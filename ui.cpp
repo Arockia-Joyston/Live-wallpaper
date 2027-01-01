@@ -102,7 +102,7 @@ struct Page {
     HBRUSH background = nullptr, card = nullptr, field = nullptr;
     UINT dpi = 96;
     int scroll = 0;
-    UINT page = 0, libraryCount = 0, activeSlot = kLibraryCapacity;
+    UINT page = 0, libraryCount = 0, activeSlot = kLibraryCapacity, selectedSlot = kLibraryCapacity, selectedTile = 0;
     UINT slots[kTiles]{kLibraryCapacity, kLibraryCapacity, kLibraryCapacity, kLibraryCapacity};
     UINT fit = 0, resolution = 0, volume = 100;
     UINT displayCount = 0, displayIndex = 0;
@@ -112,6 +112,7 @@ struct Page {
     bool audio = false, animation = false, editorReady = false, previewDirty = false, closing = false, opening = false;
     PowerOptions power;
     wchar_t activePath[kVideoPathChars]{};
+    wchar_t selectedPath[kVideoPathChars]{};
     Item items[ARRAYSIZE(kControls)];
     PreviewImage previews[kPreviewCount];
 };
@@ -335,20 +336,22 @@ void DrawControl(HDC dc, RECT rect, UINT index) {
         Text(dc, rect, label, page->secondaryFont, color);
         break;
     }
-    case Style::Tile:
+        case Style::Tile:
         if (control.id == IDC_LIBRARY_ADD) {
             Round(dc, rect, Blend(Theme::Border, RGB(57, 64, 86), hover), Px(5));
             Text(dc, rect, L"+", page->displayFont, Theme::Text, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         } else {
             RECT image = rect;
             const int inset = max(1, Px(2));
-            if (item.selected) {
-                Gradient(dc, rect, Px(5), hover);
+            const UINT slot = control.id - IDC_LIBRARY_FIRST;
+            const bool selected = page->slots[slot] < kLibraryCapacity && page->slots[slot] == page->selectedSlot;
+            if (item.selected || selected) {
+                if (item.selected) Gradient(dc, rect, Px(5), hover);
+                else Round(dc, rect, Theme::Indigo, Px(5));
                 InflateRect(&image, -inset, -inset);
             }
-            const UINT slot = control.id - IDC_LIBRARY_FIRST;
             Preview(dc, image, page->previews[slot + 1], false);
-            if (hover && !item.selected) Ring(dc, rect);
+            if (hover && !item.selected && !selected) Ring(dc, rect);
         }
         break;
     case Style::Link:
@@ -519,6 +522,26 @@ void DragVolume(HWND window, int x) {
     }
 }
 
+void SelectLibrarySlot(UINT slot) {
+    const wchar_t* path = LibraryVideo(slot);
+    if (!path) {
+        page->selectedSlot = kLibraryCapacity;
+        page->selectedPath[0] = L'\0';
+    } else {
+        page->selectedSlot = slot;
+        wcscpy_s(page->selectedPath, path);
+    }
+    bool visible = false;
+    for (UINT tile = 0; tile < kTiles; ++tile) {
+        if (page->slots[tile] < kLibraryCapacity && page->slots[tile] == page->selectedSlot) {
+            page->selectedTile = tile;
+            visible = true;
+        }
+        InvalidateRect(GetDlgItem(page->window, IDC_LIBRARY_FIRST + tile), nullptr, FALSE);
+    }
+    EnableWindow(GetDlgItem(page->window, IDC_LIBRARY_REMOVE), visible);
+}
+
 LRESULT CALLBACK ItemProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     const auto index = static_cast<UINT>(GetWindowLongPtrW(window, GWLP_USERDATA));
     Item& item = page->items[index];
@@ -564,6 +587,10 @@ LRESULT CALLBACK ItemProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         break;
     case WM_SETFOCUS:
         Reveal(index);
+        if (control.id >= IDC_LIBRARY_FIRST && control.id < IDC_LIBRARY_FIRST + static_cast<int>(kTiles)) {
+            const UINT slot = page->slots[control.id - IDC_LIBRARY_FIRST];
+            if (slot < kLibraryCapacity) SelectLibrarySlot(slot);
+        }
         if (control.style == Style::Edit) InvalidateRect(page->window, nullptr, FALSE);
         InvalidateRect(window, nullptr, FALSE);
         break;
@@ -573,6 +600,8 @@ LRESULT CALLBACK ItemProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         break;
     case WM_CONTEXTMENU:
         if (control.id >= IDC_LIBRARY_FIRST && control.id < IDC_LIBRARY_FIRST + static_cast<int>(kTiles)) {
+            const UINT slot = page->slots[control.id - IDC_LIBRARY_FIRST];
+            if (slot < kLibraryCapacity) SelectLibrarySlot(slot);
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (point.x == -1 && point.y == -1) {
                 RECT rect{};
@@ -585,6 +614,8 @@ LRESULT CALLBACK ItemProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         break;
     case WM_GETDLGCODE:
         if (slider || control.style == Style::Segment) return DLGC_WANTARROWS | (slider ? 0 : DLGC_BUTTON);
+        if (control.id >= IDC_LIBRARY_FIRST && control.id < IDC_LIBRARY_FIRST + static_cast<int>(kTiles))
+            return DLGC_WANTARROWS | DLGC_BUTTON;
         break;
     case WM_KEYDOWN:
         if (slider) {
@@ -603,6 +634,14 @@ LRESULT CALLBACK ItemProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                 const UINT adjacent = static_cast<UINT>(GetWindowLongPtrW(next, GWLP_USERDATA));
                 if (adjacent < ARRAYSIZE(kControls) && kControls[adjacent].style == Style::Segment &&
                     kControls[adjacent].y == control.y) SetFocus(next);
+            }
+            return 0;
+        } else if (control.id >= IDC_LIBRARY_FIRST && control.id < IDC_LIBRARY_FIRST + static_cast<int>(kTiles) &&
+                   (wParam == VK_LEFT || wParam == VK_RIGHT)) {
+            const int adjacentId = control.id + (wParam == VK_RIGHT ? 1 : -1);
+            if (adjacentId >= IDC_LIBRARY_FIRST && adjacentId < IDC_LIBRARY_FIRST + static_cast<int>(kTiles)) {
+                const HWND next = GetDlgItem(page->window, adjacentId);
+                if (next && IsWindowVisible(next)) SetFocus(next);
             }
             return 0;
         } else if (wParam == VK_DELETE && control.id >= IDC_LIBRARY_FIRST &&
@@ -870,6 +909,7 @@ void PaintPage(HWND window) {
     EndPaint(window, &paint);
 }
 void RefreshLibrary(bool navigate) {
+    const UINT previousSelected = page->selectedSlot;
     page->libraryCount = 0;
     UINT activeIndex = 0;
     for (UINT i = 0; i < kLibraryCapacity; ++i) {
@@ -899,10 +939,48 @@ void RefreshLibrary(bool navigate) {
         ShowWindow(control, path ? SW_SHOWNA : SW_HIDE);
         Select(id, slots[tile] < kLibraryCapacity && slots[tile] == page->activeSlot);
     }
+    if (navigate) {
+        if (page->activeSlot < kLibraryCapacity) {
+            page->selectedSlot = page->activeSlot;
+            wcscpy_s(page->selectedPath, LibraryVideo(page->activeSlot));
+        } else if (page->selectedPath[0]) {
+            const UINT found = FindLibraryVideo(page->selectedPath);
+            page->selectedSlot = found;
+            if (found == kLibraryCapacity) page->selectedPath[0] = L'\0';
+        }
+    } else {
+        const UINT found = page->selectedPath[0] ? FindLibraryVideo(page->selectedPath) : kLibraryCapacity;
+        if (found < kLibraryCapacity) {
+            page->selectedSlot = found;
+        } else if (page->selectedPath[0]) {
+            if (page->activeSlot < kLibraryCapacity && activeIndex / kTiles == page->page) {
+                page->selectedSlot = page->activeSlot;
+                wcscpy_s(page->selectedPath, LibraryVideo(page->activeSlot));
+            } else {
+                UINT fallback = kLibraryCapacity;
+                for (UINT tile = min(page->selectedTile, kTiles - 1); ; --tile) {
+                    if (page->slots[tile] < kLibraryCapacity) { fallback = page->slots[tile]; break; }
+                    if (tile == 0) break;
+                }
+                page->selectedSlot = fallback;
+                if (fallback < kLibraryCapacity) wcscpy_s(page->selectedPath, LibraryVideo(fallback));
+                else page->selectedPath[0] = L'\0';
+            }
+        }
+    }
+    bool removeEnabled = false;
+    for (UINT tile = 0; tile < kTiles; ++tile) {
+        if (page->slots[tile] < kLibraryCapacity && page->slots[tile] == page->selectedSlot) {
+            page->selectedTile = tile;
+            removeEnabled = true;
+        }
+        if (previousSelected != page->selectedSlot) {
+            InvalidateRect(GetDlgItem(page->window, IDC_LIBRARY_FIRST + tile), nullptr, FALSE);
+        }
+    }
     EnableWindow(GetDlgItem(page->window, IDC_LIBRARY_PREV), page->page > 0);
     EnableWindow(GetDlgItem(page->window, IDC_LIBRARY_NEXT), page->page < last);
-    EnableWindow(GetDlgItem(page->window, IDC_LIBRARY_REMOVE),
-                 page->activeSlot != kLibraryCapacity && activeIndex / kTiles == page->page);
+    EnableWindow(GetDlgItem(page->window, IDC_LIBRARY_REMOVE), removeEnabled);
     if (changed) {
         ClearImages();
         page->previewDirty = true;
@@ -984,14 +1062,16 @@ void Click(UINT id) {
     } else if (id >= IDC_ENGINE_AUTO && id <= IDC_ENGINE_GPU) {
         if (IsWindowEnabled(GetDlgItem(page->window, id))) Command(UiCommand::EngineChanged, id - IDC_ENGINE_AUTO);
     } else if (id >= IDC_LIBRARY_FIRST && id < IDC_LIBRARY_FIRST + kTiles) {
-        Command(UiCommand::SelectLibraryVideo, page->slots[id - IDC_LIBRARY_FIRST]);
+        const UINT slot = page->slots[id - IDC_LIBRARY_FIRST];
+        if (GetKeyState(VK_CONTROL) < 0) SelectLibrarySlot(slot);
+        else Command(UiCommand::SelectLibraryVideo, slot);
     } else {
         switch (id) {
         case IDC_CHANGE_VIDEO: case IDC_LIBRARY_ADD: BrowseVideo(); break;
         case IDC_CLEAR_VIDEO: Command(UiCommand::ClearVideo); break;
         case IDC_LIBRARY_REMOVE:
-            if (IsWindowEnabled(GetDlgItem(page->window, IDC_LIBRARY_REMOVE)))
-                Command(UiCommand::RemoveLibraryVideo, page->activeSlot);
+            if (IsWindowEnabled(GetDlgItem(page->window, IDC_LIBRARY_REMOVE)) && page->selectedSlot < kLibraryCapacity)
+                Command(UiCommand::RemoveLibraryVideo, page->selectedSlot);
             break;
         case IDC_LIBRARY_PREV: if (page->page) { --page->page; RefreshLibrary(false); } break;
         case IDC_LIBRARY_NEXT:
@@ -1136,7 +1216,7 @@ INT_PTR CALLBACK SettingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ClientToScreen(window, &point);
         if (gpu && !IsWindowEnabled(gpu) && GetWindowRect(gpu, &box) && PtInRect(&box, point)) {
-            if (message == WM_MOUSEHOVER) Tooltip(gpu, L"An approved integrated GPU must drive every active monitor.");
+            if (message == WM_MOUSEHOVER) Tooltip(gpu, L"An approved integrated GPU must drive all monitors of an active video.");
             else if (!page->tooltip) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_HOVER | TME_LEAVE, window, HOVER_DEFAULT};
                 TrackMouseEvent(&track);

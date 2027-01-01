@@ -32,6 +32,71 @@ wchar_t* CopyVideoPath(const wchar_t* path) {
     return copy;
 }
 
+bool RemoveMonitorAssignments(const wchar_t* path) {
+    if (!canSave || !path || !*path) return true;
+    DWORD capacity = 4096;
+    wchar_t* sections = nullptr;
+    for (;;) {
+        auto* buffer = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(wchar_t)));
+        if (!buffer) { if (sections) HeapFree(GetProcessHeap(), 0, sections); return false; }
+        if (sections) HeapFree(GetProcessHeap(), 0, sections);
+        sections = buffer;
+        const DWORD length = GetPrivateProfileSectionNamesW(sections, capacity, ini);
+        if (length < capacity - 2) break;
+        if (capacity >= 1024 * 1024) { HeapFree(GetProcessHeap(), 0, sections); return false; }
+        capacity *= 2;
+    }
+    auto* value = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, kVideoPathChars * sizeof(wchar_t)));
+    if (!value) { HeapFree(GetProcessHeap(), 0, sections); return false; }
+    bool ok = true;
+    for (const wchar_t* section = sections; *section; section += wcslen(section) + 1) {
+        if (wcsncmp(section, L"Monitor.", 8) != 0) continue;
+        const DWORD length = GetPrivateProfileStringW(section, L"Video", L"", value, kVideoPathChars, ini);
+        if (length && length < kVideoPathChars - 1 &&
+            CompareStringOrdinal(value, -1, path, -1, TRUE) == CSTR_EQUAL) {
+            if (!WritePrivateProfileStringW(section, L"Video", nullptr, ini)) { ok = false; continue; }
+            wchar_t check[4]{};
+            if (GetPrivateProfileSectionW(section, check, ARRAYSIZE(check), ini) == 0) {
+                WritePrivateProfileStringW(section, nullptr, nullptr, ini);
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, value);
+    HeapFree(GetProcessHeap(), 0, sections);
+    return ok;
+}
+
+bool SyncLibrarySlots(wchar_t* const (&next)[kLibraryCapacity], const bool (&nextVolatile)[kLibraryCapacity]) {
+    for (UINT i = 0; i < kLibraryCapacity; ++i) {
+        const bool wantWrite = next[i] && !nextVolatile[i];
+        const bool hadSaved = library[i] && !volatileLibrary[i];
+        const bool same = wantWrite && hadSaved && wcscmp(library[i], next[i]) == 0;
+        if (same || (!wantWrite && !hadSaved)) continue;
+        if (!canSave) return false;
+        wchar_t key[12];
+        LibraryKey(i, key);
+        if (!WritePrivateProfileStringW(L"Library", key, wantWrite ? next[i] : nullptr, ini)) return false;
+    }
+    return true;
+}
+
+bool CompactLibrary(UINT skipSlot = kLibraryCapacity) {
+    wchar_t* next[kLibraryCapacity]{};
+    bool nextVolatile[kLibraryCapacity]{};
+    UINT used = 0;
+    for (UINT i = 0; i < kLibraryCapacity; ++i) {
+        if (i == skipSlot || !library[i]) continue;
+        next[used] = library[i];
+        nextVolatile[used] = volatileLibrary[i];
+        ++used;
+    }
+    if (!SyncLibrarySlots(next, nextVolatile)) return false;
+    if (skipSlot < kLibraryCapacity && library[skipSlot]) HeapFree(GetProcessHeap(), 0, library[skipSlot]);
+    memcpy(library, next, sizeof(library));
+    memcpy(volatileLibrary, nextVolatile, sizeof(volatileLibrary));
+    return true;
+}
+
 void ReadVideoLibrary(const wchar_t* activePath) {
     auto* path = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, kVideoPathChars * sizeof(wchar_t)));
     if (!path) return;
@@ -264,10 +329,7 @@ bool SaveProfile(Settings& settings, Profile profile) {
         if (!PersistProfile(updated)) return false;
         settings = updated;
     }
-    PowerOptions power = settings.power;
-    power.onBattery = profile == Profile::Eco ? BatteryAction::Limit : BatteryAction::Nothing;
-    power.onSaver = BatteryAction::Pause;
-    return SavePowerOptions(settings, power);
+    return true;
 }
 
 bool SaveMute(Settings& settings, bool muted) {
@@ -331,8 +393,17 @@ bool AddLibraryVideo(const wchar_t* path) {
     if (existing < kLibraryCapacity && !volatileLibrary[existing]) return true;
     UINT slot = existing;
     if (slot == kLibraryCapacity) {
-        for (slot = 0; slot < kLibraryCapacity && library[slot]; ++slot) {}
-        if (slot == kLibraryCapacity) return false;
+        UINT count = 0;
+        UINT nextTail = 0;
+        for (UINT i = 0; i < kLibraryCapacity; ++i) {
+            if (library[i]) { ++count; nextTail = i + 1; }
+        }
+        if (count == kLibraryCapacity) return false;
+        if (nextTail == kLibraryCapacity) {
+            if (!CompactLibrary()) return false;
+            nextTail = count;
+        }
+        slot = nextTail;
     }
     wchar_t* copy = library[slot] ? nullptr : CopyVideoPath(path);
     if (!library[slot] && !copy) return false;
@@ -348,14 +419,10 @@ bool AddLibraryVideo(const wchar_t* path) {
 }
 
 bool RemoveLibraryVideo(UINT slot) {
-    if (!LibraryVideo(slot)) return false;
-    wchar_t key[12];
-    LibraryKey(slot, key);
-    if (!volatileLibrary[slot] && (!canSave || !WritePrivateProfileStringW(L"Library", key, nullptr, ini))) return false;
-    HeapFree(GetProcessHeap(), 0, library[slot]);
-    library[slot] = nullptr;
-    volatileLibrary[slot] = false;
-    return true;
+    const wchar_t* target = LibraryVideo(slot);
+    if (!target) return false;
+    if (!RemoveMonitorAssignments(target)) return false;
+    return CompactLibrary(slot);
 }
 
 void ReleaseLibrary() {

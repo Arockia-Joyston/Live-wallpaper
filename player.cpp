@@ -1,5 +1,6 @@
 #include "player.h"
 
+#include "gpu_select.h"
 #include "render_cpu.h"
 
 #include <mferror.h>
@@ -32,6 +33,7 @@ struct Worker {
     bool covered = false;
     bool allowAudio = true;
     bool allowGpu = true;
+    GpuNotice initialNotice = GpuNotice::None;
     DesktopTarget layout[kMaxDisplays]{};
     UINT layoutCount = 0;
     DesktopTarget* targets = nullptr;
@@ -477,7 +479,8 @@ void UpdateGpuView(Worker& worker, UINT generation, const Settings& settings, co
 }
 
 HRESULT PlayIntegrated(Worker& worker, const Settings& requested, const Settings& settings, UINT generation, HANDLE timer,
-                       const VideoFormat& video, Decision& exit, GpuNotice& notice, LONGLONG& position) {
+                       const VideoFormat& video, Decision& exit, GpuNotice& notice, LONGLONG& position, bool& topologyReset) {
+    topologyReset = false;
     Timeline clock;
     if (!QueryPerformanceFrequency(&clock.frequency) || !clock.frequency.QuadPart) return E_FAIL;
     exit = WaitUntil(worker, generation, timer, clock, 0);
@@ -516,6 +519,10 @@ HRESULT PlayIntegrated(Worker& worker, const Settings& requested, const Settings
             verified = presented = false;
             continue;
         }
+        if (exit == Decision::Failed && gpu.TopologyReset()) {
+            topologyReset = true;
+            return DXGI_ERROR_DEVICE_RESET;
+        }
         if (exit != Decision::Continue) return exit == Decision::Failed ? E_FAIL : S_OK;
         clock.lastShown = clock.Now();
         const LONGLONG elapsed = clock.lastShown - clock.origin;
@@ -536,7 +543,12 @@ HRESULT PlayIntegrated(Worker& worker, const Settings& requested, const Settings
             if (FAILED(hr)) { notice = GpuNotice::Device; return hr; }
         }
         hr = gpu.Frame(!verified);
-        if (FAILED(hr)) { position = gpu.Position(); notice = gpu.Failure(); return hr; }
+        if (FAILED(hr)) {
+            position = gpu.Position();
+            topologyReset = gpu.TopologyReset();
+            notice = gpu.Failure();
+            return hr;
+        }
         if (hr == S_OK) {
             frameAt = elapsed;
             if (verified && bound && (!presented || reportedCap != cap)) {
@@ -579,7 +591,7 @@ HRESULT PlaySelection(Worker& worker, const Settings& requested, UINT generation
     }
 
     LONGLONG position = 0;
-    GpuNotice notice = GpuNotice::None;
+    GpuNotice notice = worker.initialNotice;
     VideoFormat video;
     bool gpuRequested = worker.allowGpu && requested.engine == RenderEngine::Integrated;
     if (gpuRequested && !resumeIntegrated && GetTickCount64() < worker.nextGpuAttempt) {
@@ -597,20 +609,25 @@ HRESULT PlaySelection(Worker& worker, const Settings& requested, UINT generation
         if (exit != Decision::Promote) return played;
     }
 
-    worker.nextGpuAttempt = GetTickCount64() + 60000;
+    bool topologyReset = false;
     HRESULT played = DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     if (!InterlockedCompareExchange(&integratedActive, 1, 0)) {
-        played = PlayIntegrated(worker, requested, settings, generation, timer, video, exit, notice, position);
-        if (LostIntegratedDevice(played)) {
-            played = PlayIntegrated(worker, requested, settings, generation, timer, video, exit, notice, position);
+        played = PlayIntegrated(worker, requested, settings, generation, timer, video, exit, notice, position, topologyReset);
+        if (!topologyReset && LostIntegratedDevice(played)) {
+            played = PlayIntegrated(worker, requested, settings, generation, timer, video, exit, notice, position, topologyReset);
         }
         CoFreeUnusedLibrariesEx(0, 0);
         InterlockedExchange(&integratedActive, 0);
     }
     if (SUCCEEDED(played) || exit == Decision::Reconfigure || exit == Decision::Stop) return played;
-    if (notice == GpuNotice::None) notice = GpuNotice::Device;
-    if (requested.engine == RenderEngine::Auto) LowerFps(settings);
-    Remember(requested, settings, RenderEngine::Cpu);
+    if (!topologyReset) {
+        worker.nextGpuAttempt = GetTickCount64() + 60000;
+        if (notice == GpuNotice::None) notice = GpuNotice::Device;
+        if (requested.engine == RenderEngine::Auto) LowerFps(settings);
+        Remember(requested, settings, RenderEngine::Cpu);
+    } else {
+        notice = GpuNotice::None;
+    }
     PlayerView fallback{PlayerState::Opening};
     fallback.gpuNotice = notice;
     Publish(worker, generation, fallback, true);
@@ -700,7 +717,7 @@ bool SameLayout(const Worker& worker, const PlayerRoute* routes, UINT count, UIN
 }
 
 bool ChangeSelection(Worker& worker, const Settings& settings, const wchar_t* path,
-                     bool paused, bool resumeIntegrated, bool limitFps) {
+                     bool paused, bool resumeIntegrated, bool limitFps, GpuNotice initialNotice, bool resetGpuCooldown) {
     AcquireSRWLockExclusive(&worker.commandLock);
     worker.settings = settings;
     wcscpy_s(worker.settings.videoPath, path);
@@ -710,6 +727,8 @@ bool ChangeSelection(Worker& worker, const Settings& settings, const wchar_t* pa
     worker.limitFps = limitFps;
     worker.idleRequested = false;
     worker.resumeIntegrated = resumeIntegrated;
+    worker.initialNotice = initialNotice;
+    if (resetGpuCooldown) worker.nextGpuAttempt = 0;
     if (worker.targets) HeapFree(GetProcessHeap(), 0, worker.targets);
     worker.targets = nullptr;
     worker.targetCount = 0;
@@ -717,6 +736,21 @@ bool ChangeSelection(Worker& worker, const Settings& settings, const wchar_t* pa
     ++worker.targetRevision;
     ReleaseSRWLockExclusive(&worker.commandLock);
     return SetEvent(worker.changed) != FALSE;
+}
+
+template<class Predicate>
+UINT PickGpuGroup(const RouteGroup* groups, UINT groupCount, const PlayerRoute* routes, UINT routeCount, Predicate&& eligible) {
+    for (UINT pass = 0; pass < 2; ++pass) {
+        for (UINT g = 0; g < groupCount; ++g) {
+            if ((pass == 0) != groups[g].primary) continue;
+            bool ok = true;
+            for (UINT i = 0; i < routeCount && ok; ++i) {
+                if (groups[g].mask & (1u << i)) ok = eligible(routes[i].display.monitor);
+            }
+            if (ok) return g;
+        }
+    }
+    return kMaxDisplays;
 }
 
 Worker* MonitorWorker(HMONITOR monitor) {
@@ -733,12 +767,13 @@ PlayerView GroupView(Worker& worker) {
 
 } // namespace
 
-bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated, bool limitFps) {
-    return ConfigurePlayers(controller, settings, nullptr, 0, paused, resumeIntegrated, limitFps);
+bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated,
+                     bool limitFps, bool resetGpuCooldown) {
+    return ConfigurePlayers(controller, settings, nullptr, 0, paused, resumeIntegrated, limitFps, resetGpuCooldown);
 }
 
 bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRoute* routes, UINT count,
-                      bool paused, bool resumeIntegrated, bool limitFps) {
+                      bool paused, bool resumeIntegrated, bool limitFps, bool resetGpuCooldown) {
     if (count > kMaxDisplays || (count && !routes)) return false;
     RouteGroup groups[kMaxDisplays]{};
     UINT groupCount = 0;
@@ -753,12 +788,28 @@ bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRou
     }
     if (!count && settings.videoPath[0]) { groups[0] = {settings.videoPath, 0, true}; groupCount = 1; }
 
+    UINT gpuGroup = kMaxDisplays;
+    GpuNotice initialNotice = GpuNotice::None;
+    if (groupCount && settings.engine == RenderEngine::Integrated) {
+        IntegratedAdapter adapter;
+        if (SUCCEEDED(adapter.Find())) {
+            gpuGroup = PickGpuGroup(groups, groupCount, routes, count,
+                                    [&adapter](HMONITOR monitor) { return adapter.Drives(monitor); });
+        }
+        if (gpuGroup == kMaxDisplays) initialNotice = GpuNotice::NoAdapter;
+    } else if (groupCount && settings.engine == RenderEngine::Auto) {
+        gpuGroup = PickGpuGroup(groups, groupCount, routes, count,
+                                [](HMONITOR monitor) { return MonitorLooksIntegrated(monitor); });
+    }
+
     // The verification counters belong to the process. Keep one hardware decoder so
     // a second stream cannot make a software decode look hardware-accelerated.
     Worker* existing = player;
     UINT match = 0;
     for (; match < groupCount && existing; ++match, existing = existing->next) {
-        if (!SameLayout(*existing, routes, count, groups[match].mask) || existing->allowAudio != groups[match].primary) break;
+        if (!SameLayout(*existing, routes, count, groups[match].mask) ||
+            existing->allowAudio != groups[match].primary ||
+            existing->allowGpu != (match == gpuGroup)) break;
     }
     if (match != groupCount || existing) {
         if (!StopPlayer()) return false;
@@ -766,7 +817,7 @@ bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRou
         for (UINT group = 0; group < groupCount; ++group) {
             Worker* worker = CreateWorker(controller);
             if (!worker) { StopPlayer(); return false; }
-            worker->allowGpu = group == 0;
+            worker->allowGpu = group == gpuGroup;
             worker->allowAudio = groups[group].primary;
             for (UINT i = 0; i < count; ++i) {
                 if (groups[group].mask & (1u << i)) worker->layout[worker->layoutCount++] = routes[i].display;
@@ -778,7 +829,9 @@ bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRou
     bool configured = true;
     UINT group = 0;
     for (Worker* worker = player; worker; worker = worker->next, ++group) {
-        configured &= ChangeSelection(*worker, settings, groups[group].path, paused, resumeIntegrated, limitFps);
+        const GpuNotice groupNotice = group == 0 ? initialNotice : GpuNotice::None;
+        configured &= ChangeSelection(*worker, settings, groups[group].path, paused, resumeIntegrated,
+                                      limitFps, groupNotice, resetGpuCooldown);
     }
     if (!configured) StopPlayer();
     return configured;
@@ -844,9 +897,21 @@ void SetPlayerTargets(DesktopTarget* targets, UINT count) {
 PlayerView ReadPlayerView() {
     PlayerView summary{};
     bool anyFailure = false, anyOpening = false, anyWants = false, allIdle = true;
+    bool activeIntegrated = false, activeCpu = false, primaryAudio = false;
+    PlayerView integratedView{};
+    GpuNotice fallbackNotice = GpuNotice::None;
     for (Worker* worker = player; worker; worker = worker->next) {
         InterlockedExchange(&worker->updateQueued, 0);
         const PlayerView view = GroupView(*worker);
+        const bool playingFrame = view.state == PlayerState::Playing && view.hasFrame;
+        if (playingFrame && view.integrated) {
+            if (!activeIntegrated) integratedView = view;
+            activeIntegrated = true;
+            if (worker->allowAudio) primaryAudio = true;
+        } else if (playingFrame && !view.integrated) {
+            activeCpu = true;
+        }
+        if (fallbackNotice == GpuNotice::None && view.gpuNotice != GpuNotice::None) fallbackNotice = view.gpuNotice;
         if (worker == player || (!summary.hasFrame && view.hasFrame) ||
             (summary.state == PlayerState::Idle && view.state != PlayerState::Idle)) summary = view;
         anyWants |= view.wantsGpuTargets;
@@ -854,8 +919,15 @@ PlayerView ReadPlayerView() {
         anyFailure |= view.state == PlayerState::Failed;
         if (view.hasFrame || view.state == PlayerState::Opening) allIdle &= view.deepIdle;
     }
+    if (activeIntegrated && !summary.integrated) {
+        summary.integrated = true;
+        wcscpy_s(summary.adapter, integratedView.adapter);
+    }
     if (!summary.hasFrame && anyOpening) summary.state = PlayerState::Opening;
     summary.wantsGpuTargets = anyWants;
+    summary.mixedEngines = activeIntegrated && activeCpu;
+    summary.audio = primaryAudio;
+    summary.gpuNotice = activeIntegrated ? GpuNotice::None : fallbackNotice;
     summary.partialFailure = anyFailure && summary.hasFrame;
     summary.deepIdle = summary.hasFrame && allIdle;
     return summary;

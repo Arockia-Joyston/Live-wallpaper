@@ -6,6 +6,7 @@ enum class Integration { Unknown, Discrete, Integrated };
 
 bool AllowsIntegratedAdapter(const DXGI_ADAPTER_DESC1& description, Integration integration);
 bool HasPotentialIntegratedDisplay();
+bool MonitorLooksIntegrated(HMONITOR monitor);
 bool GpuLibrariesResident();
 bool SetPowerSavingGpuPreference(const wchar_t* executable);
 bool RemoveGpuPreference(const wchar_t* executable);

@@ -22,6 +22,7 @@ public:
     void ReleaseDecoder();
     HRESULT ResumeDecoder(const Settings& settings, const VideoFormat& format, LONGLONG position);
     bool HasTargets() const;
+    bool TopologyReset() const;
     LONGLONG Position() const;
     const wchar_t* Name() const;
     GpuNotice Failure() const { return notice_; }

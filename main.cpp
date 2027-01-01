@@ -134,7 +134,7 @@ const wchar_t* SettingsWarning() {
     }
     switch (app.playback.gpuNotice) {
     case GpuNotice::NoAdapter:
-        return L"No approved integrated GPU drives every active monitor. Using CPU playback.";
+        return L"No approved integrated GPU drives an active video group. Using CPU playback.";
     case GpuNotice::Decoder:
         return L"Integrated hardware decoding could not be verified for this video. Using CPU playback.";
     case GpuNotice::Device:
@@ -165,7 +165,7 @@ bool UpdateDisplays() {
     return changed;
 }
 
-bool ConfigureWallpaper(HWND window, bool resumeIntegrated) {
+bool ConfigureWallpaper(HWND window, bool resumeIntegrated, bool resetGpuCooldown) {
     PlayerRoute routes[kMaxDisplays]{};
     wchar_t* overrides[kMaxDisplays]{};
     app.hasSelection = !app.displayCount && app.settings.videoPath[0] != L'\0';
@@ -182,12 +182,13 @@ bool ConfigureWallpaper(HWND window, bool resumeIntegrated) {
                       static_cast<UINT>(output.bounds.bottom - output.bounds.top), false}, path, output.primary};
     }
     app.power = EvaluateRules(app.hasSelection);
-    const bool configured = ConfigurePlayers(window, app.settings, routes, app.displayCount, IsPaused(), resumeIntegrated, app.power.limitFps);
+    const bool configured = ConfigurePlayers(window, app.settings, routes, app.displayCount, IsPaused(),
+                                             resumeIntegrated, app.power.limitFps, resetGpuCooldown);
     for (auto* local : overrides) if (local) HeapFree(GetProcessHeap(), 0, local);
     return configured;
 }
 
-void RestartPlayback(HWND window, bool sameVideo = true) {
+void RestartPlayback(HWND window, bool sameVideo = true, bool resetGpuCooldown = false) {
     const bool resumeIntegrated = sameVideo && app.playback.integrated && app.settings.engine == RenderEngine::Integrated;
     DetachDesktop();
     app.desktopAttached = false;
@@ -195,7 +196,7 @@ void RestartPlayback(HWND window, bool sameVideo = true) {
     app.desktopExposed = false;
     app.gpuTargetsSent = false;
     app.desktopUnavailable = false;
-    const bool configured = ConfigureWallpaper(window, resumeIntegrated);
+    const bool configured = ConfigureWallpaper(window, resumeIntegrated, resetGpuCooldown || !sameVideo);
     app.playback = configured ? PlayerView{app.hasSelection ? PlayerState::Opening : PlayerState::Idle} : PlayerView{PlayerState::Failed, E_FAIL};
     SyncDeepIdleTimer(window, true);
 }
@@ -203,8 +204,10 @@ void RestartPlayback(HWND window, bool sameVideo = true) {
 void UpdateSettingsVideoDetails() {
     const auto& playback = app.playback;
     const bool available = app.potentialIntegratedDisplay && playback.gpuNotice != GpuNotice::NoAdapter;
-    RefreshVideoDetails(playback.width, playback.height, playback.fps,
-                        playback.integrated ? playback.adapter : L"CPU only", playback.integrated,
+    wchar_t engine[144]{};
+    if (playback.integrated && playback.mixedEngines) swprintf_s(engine, L"%ls + CPU", playback.adapter);
+    else wcscpy_s(engine, playback.integrated ? playback.adapter : L"CPU only");
+    RefreshVideoDetails(playback.width, playback.height, playback.fps, engine, playback.audio,
                         available, playback.effectiveFps, playback.effectiveResolution, playback.deepIdle);
 }
 
@@ -352,7 +355,8 @@ void UpdatePlayback(HWND window) {
     }
     if (before.state != app.playback.state || before.error != app.playback.error || before.width != app.playback.width ||
         before.height != app.playback.height || before.fps != app.playback.fps || before.tooHeavy != app.playback.tooHeavy ||
-        before.integrated != app.playback.integrated || before.gpuNotice != app.playback.gpuNotice ||
+        before.integrated != app.playback.integrated || before.mixedEngines != app.playback.mixedEngines ||
+        before.audio != app.playback.audio || before.gpuNotice != app.playback.gpuNotice ||
         before.effectiveFps != app.playback.effectiveFps || before.effectiveResolution != app.playback.effectiveResolution ||
         before.deepIdle != app.playback.deepIdle || before.partialFailure != app.playback.partialFailure ||
         wasAttached != app.desktopAttached || wasUnavailable != app.desktopUnavailable) {
@@ -390,6 +394,7 @@ void ExecuteUiCommand(HWND window, UiCommand command, LPARAM value) {
     bool saved;
     bool restart = false;
     bool sameVideo = true;
+    bool resetCooldown = false;
     switch (command) {
     case UiCommand::ProfileChanged: {
         if (value < 0 || value > static_cast<LPARAM>(Profile::Quality)) return;
@@ -417,9 +422,12 @@ void ExecuteUiCommand(HWND window, UiCommand command, LPARAM value) {
     case UiCommand::RemoveLibraryVideo: {
         const UINT slot = static_cast<UINT>(value);
         if (!LibraryVideo(slot)) return;
-        saved = (FindLibraryVideo(app.settings.videoPath) != slot || SelectVideo(window, L"")) && RemoveLibraryVideo(slot);
+        const bool wasDefault = FindLibraryVideo(app.settings.videoPath) == slot;
+        saved = RemoveLibraryVideo(slot) && (!wasDefault || SaveVideo(app.settings, L""));
         app.warning = saved ? L"" : L"Motile could not remove the video from the library.";
-        restart = saved && app.settings.perMonitor;
+        restart = saved && (wasDefault || app.settings.perMonitor);
+        sameVideo = !wasDefault;
+        resetCooldown = saved && app.settings.perMonitor;
         break;
     }
     case UiCommand::ClearVideo:
@@ -496,6 +504,7 @@ void ExecuteUiCommand(HWND window, UiCommand command, LPARAM value) {
         saved = SaveMonitorMode(app.settings, value != 0);
         app.warning = saved ? L"" : L"Motile could not save the display mode.";
         restart = saved;
+        resetCooldown = saved;
         break;
     case UiCommand::MonitorVideoChanged: {
         const UINT display = LOWORD(value);
@@ -505,6 +514,7 @@ void ExecuteUiCommand(HWND window, UiCommand command, LPARAM value) {
         saved = SaveMonitorVideo(app.displays[display].identity, path);
         app.warning = saved ? L"" : L"Motile could not save the monitor wallpaper.";
         restart = saved;
+        resetCooldown = saved;
         break;
     }
     case UiCommand::RemoveRegistry: {
@@ -517,7 +527,7 @@ void ExecuteUiCommand(HWND window, UiCommand command, LPARAM value) {
     default:
         return;
     }
-    if (restart) RestartPlayback(window, sameVideo);
+    if (restart) RestartPlayback(window, sameVideo, resetCooldown);
     Refresh(window);
     if (!saved) ShowSettings(window);
 }
@@ -674,11 +684,11 @@ LRESULT CALLBACK ControllerProc(HWND window, UINT message, WPARAM wParam, LPARAM
     case kDesktopRefreshMessage:
         app.desktopRefreshQueued = false;
         app.potentialIntegratedDisplay = HasPotentialIntegratedDisplay();
-        if (app.topologyChanged && UpdateDisplays()) {
+        if (app.topologyChanged) {
             app.topologyChanged = false;
-            RestartPlayback(window);
+            UpdateDisplays();
+            RestartPlayback(window, true, true);
         } else {
-            app.topologyChanged = false;
             DetachDesktop();
             app.desktopAttached = false;
             app.desktopExposed = false;

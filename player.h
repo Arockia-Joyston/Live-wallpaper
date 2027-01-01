@@ -17,6 +17,8 @@ struct PlayerView {
     bool tooHeavy = false;
     bool wantsGpuTargets = false;
     bool integrated = false;
+    bool mixedEngines = false;
+    bool audio = false;
     GpuNotice gpuNotice = GpuNotice::None;
     UINT effectiveFps = 0;
     Resolution effectiveResolution = Resolution::Auto;
@@ -31,9 +33,10 @@ struct PlayerRoute {
     bool primary;
 };
 
-bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated = false, bool limitFps = false);
+bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated = false,
+                     bool limitFps = false, bool resetGpuCooldown = false);
 bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRoute* routes, UINT count,
-                      bool paused, bool resumeIntegrated, bool limitFps);
+                      bool paused, bool resumeIntegrated, bool limitFps, bool resetGpuCooldown = false);
 void SetPlayerPolicy(bool paused, bool limitFps);
 void RequestPlayerDeepIdle();
 void SetPlayerAudio(bool muted, UINT volume);

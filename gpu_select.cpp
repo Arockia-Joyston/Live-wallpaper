@@ -37,13 +37,13 @@ Integration ReadIntegration(IDXCoreAdapterFactory* factory, const LUID& luid) {
 
 struct OutputCheck {
     const IntegratedAdapter& adapter;
-    bool any = false;
+    bool driven = false;
 };
 
 BOOL CALLBACK IsIntegratedOutput(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
     auto& check = *reinterpret_cast<OutputCheck*>(parameter);
-    check.any = true;
-    return check.adapter.Drives(monitor);
+    if (check.adapter.Drives(monitor)) check.driven = true;
+    return TRUE;
 }
 
 } // namespace
@@ -75,6 +75,23 @@ bool HasPotentialIntegratedDisplay() {
     }
     // Display descriptions are a UI hint. Only DXGI and DXCore can authorize a device.
     return !enumerated;
+}
+
+bool MonitorLooksIntegrated(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
+    for (DWORD number = 0;; ++number) {
+        DISPLAY_DEVICEW device{sizeof(device)};
+        if (!EnumDisplayDevicesW(nullptr, number, &device, 0)) break;
+        if (CompareStringOrdinal(device.DeviceName, -1, info.szDevice, -1, TRUE) != CSTR_EQUAL) continue;
+        if (Contains(device.DeviceID, L"VEN_8086")) {
+            return !Contains(device.DeviceString, L"Arc") && !Contains(device.DeviceString, L"MAX") &&
+                   !Contains(device.DeviceString, L"DG1");
+        }
+        return Contains(device.DeviceID, L"VEN_1002") != FALSE;
+    }
+    return false;
 }
 
 bool GpuLibrariesResident() {
@@ -131,7 +148,7 @@ HRESULT IntegratedAdapter::Find() {
         adapter_ = adapter.Get();
         adapter_->AddRef();
         OutputCheck outputs{*this};
-        if (EnumDisplayMonitors(nullptr, nullptr, IsIntegratedOutput, reinterpret_cast<LPARAM>(&outputs)) && outputs.any) {
+        if (EnumDisplayMonitors(nullptr, nullptr, IsIntegratedOutput, reinterpret_cast<LPARAM>(&outputs)) && outputs.driven) {
             description_ = description;
             result = S_OK;
             break;

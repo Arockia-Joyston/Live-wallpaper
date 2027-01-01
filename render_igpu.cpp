@@ -159,6 +159,7 @@ struct IntegratedPlayback::State {
     UINT volume = 0;
     bool muted = true;
     bool committed = false;
+    bool topologyReset = false;
 
     void CloseDecoder() {
         if (engine.Get() && FAILED(engine->Shutdown())) OutputDebugStringW(L"Motile: Media Engine shutdown failed\n");
@@ -372,10 +373,11 @@ HRESULT IntegratedPlayback::Frame(bool probeOnly) {
         const RECT area{0, 0, static_cast<LONG>(description.Width), static_cast<LONG>(description.Height)};
         return state.engine->TransferVideoFrame(state.probe.Get(), nullptr, &area, &kBorder);
     }
-    if (!state.adapter.Factory()->IsCurrent()) return DXGI_ERROR_DEVICE_RESET;
+    if (!state.adapter.Factory()->IsCurrent()) { state.topologyReset = true; return DXGI_ERROR_DEVICE_RESET; }
     for (Chain* chain = state.chains; chain; chain = chain->next) {
         if (chain->desktop.covered) continue;
         if (MonitorFromWindow(chain->desktop.window, MONITOR_DEFAULTTONULL) != chain->desktop.monitor) {
+            state.topologyReset = true;
             return DXGI_ERROR_DEVICE_RESET;
         }
         MfPtr<ID3D11Texture2D> output;
@@ -394,6 +396,7 @@ HRESULT IntegratedPlayback::Frame(bool probeOnly) {
 }
 
 bool IntegratedPlayback::HasTargets() const { return state_ && state_->chains; }
+bool IntegratedPlayback::TopologyReset() const { return state_ && state_->topologyReset; }
 
 HRESULT IntegratedPlayback::Rebind(const DesktopTarget* monitors, UINT count) {
     if (!count || !monitors) return E_INVALIDARG;
@@ -405,9 +408,15 @@ HRESULT IntegratedPlayback::Rebind(const DesktopTarget* monitors, UINT count) {
         for (UINT i = 0; i < count; ++i) {
             if (monitors[i].monitor == chain->desktop.monitor) { next = &monitors[i]; break; }
         }
-        if (!next || next->width != chain->desktop.width || next->height != chain->desktop.height) return DXGI_ERROR_DEVICE_RESET;
+        if (!next || next->width != chain->desktop.width || next->height != chain->desktop.height) {
+            state.topologyReset = true;
+            return DXGI_ERROR_DEVICE_RESET;
+        }
         if (next->window != chain->desktop.window) {
-            if (!state.adapter.Drives(next->monitor) || !IsWindow(next->window)) return DXGI_ERROR_DEVICE_RESET;
+            if (!state.adapter.Drives(next->monitor) || !IsWindow(next->window)) {
+                state.topologyReset = true;
+                return DXGI_ERROR_DEVICE_RESET;
+            }
             HRESULT hr = state.compositor->CreateTargetForHwnd(next->window, TRUE, chain->target.Put());
             if (FAILED(hr) || FAILED(hr = chain->target->SetRoot(chain->visual.Get()))) return hr;
             changed = true;
@@ -415,7 +424,7 @@ HRESULT IntegratedPlayback::Rebind(const DesktopTarget* monitors, UINT count) {
         chain->desktop = *next;
         ++matched;
     }
-    if (matched != count) return DXGI_ERROR_DEVICE_RESET;
+    if (matched != count) { state.topologyReset = true; return DXGI_ERROR_DEVICE_RESET; }
     return changed ? state.compositor->Commit() : S_OK;
 }
 
