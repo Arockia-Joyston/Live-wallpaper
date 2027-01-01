@@ -1,5 +1,7 @@
 #pragma once
 
+#define IDI_MOTILE           1
+
 #define IDD_SETTINGS         100
 #define IDC_STATUS           101
 #define IDC_PROFILE          102
@@ -19,3 +21,24 @@
 #define IDC_ENGINE_GPU       116
 #define IDC_VOLUME           117
 #define IDC_ACTIVE_ENGINE    118
+#define IDC_LIBRARY_ADD      119
+#define IDC_LIBRARY_PREV     120
+#define IDC_RULE_COVER       121
+#define IDC_RULE_GAME        122
+#define IDC_RULE_LISTED      123
+#define IDC_RULE_LOCKED      124
+#define IDC_RULE_DISPLAY     125
+#define IDC_RULE_REMOTE      126
+#define IDC_RULE_IDLE        127
+#define IDC_RULE_APPS        128
+#define IDC_RULE_BATTERY     129
+#define IDC_RULE_SAVER       130
+#define IDC_LIBRARY_NEXT     131
+#define IDC_LIBRARY_FIRST    132
+#define IDC_FPS_FIRST        136
+#define IDC_PROFILE_FIRST    140
+#define IDC_LIBRARY_REMOVE   143
+#define IDC_VOLUME_VALUE     144
+#define IDC_MONITOR_MODE     145
+#define IDC_MONITOR_DISPLAY  146
+#define IDC_MONITOR_VIDEO    147

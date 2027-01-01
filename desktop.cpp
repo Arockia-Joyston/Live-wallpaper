@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "rules.h"
 
 namespace {
 
@@ -30,6 +31,40 @@ struct Surface {
 Surface* surfaces;
 ATOM surfaceClass;
 DesktopPainter desktopPainter;
+
+struct DisplayScan { DisplayOutput* outputs; UINT count; };
+
+UINT64 DisplayIdentity(const wchar_t* name) {
+    UINT64 hash = 14695981039346656037ull;
+    for (wchar_t ch = *name; ch; ch = *++name) {
+        if (ch >= L'a' && ch <= L'z') ch -= L'a' - L'A';
+        hash = (hash ^ static_cast<UINT16>(ch)) * 1099511628211ull;
+    }
+    return hash;
+}
+
+BOOL CALLBACK ReadDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM value) {
+    auto& scan = *reinterpret_cast<DisplayScan*>(value);
+    if (scan.count == kMaxDisplays) return TRUE;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+    auto& output = scan.outputs[scan.count++];
+    output.monitor = monitor;
+    output.bounds = info.rcMonitor;
+    output.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    output.identity = DisplayIdentity(info.szDevice);
+    lstrcpynW(output.name, info.szDevice, ARRAYSIZE(output.name));
+    for (DWORD index = 0; ; ++index) {
+        DISPLAY_DEVICEW device{sizeof(device)};
+        if (!EnumDisplayDevicesW(info.szDevice, index, &device, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE) || !device.DeviceID[0]) continue;
+        output.identity = DisplayIdentity(device.DeviceID);
+        if (device.DeviceString[0]) lstrcpynW(output.name, device.DeviceString, ARRAYSIZE(output.name));
+        break;
+    }
+    return TRUE;
+}
 
 using GetDpiContext = decltype(&GetWindowDpiAwarenessContext);
 using SetDpiContext = decltype(&SetThreadDpiAwarenessContext);
@@ -135,9 +170,14 @@ HWND FindMonitorParent(const ShellLayers& layers, const RECT& monitor, RECT& pla
 }
 
 void PaintSurface(HWND window, HDC dc, const RECT& bounds) {
+    const auto* surface = reinterpret_cast<const Surface*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (surface && surface->target.covered) return;
     RECT client{};
-    if (desktopPainter && GetClientRect(window, &client) &&
-        desktopPainter(dc, bounds, client.right - client.left, client.bottom - client.top)) return;
+    if (desktopPainter) {
+        if (surface && GetClientRect(window, &client))
+            desktopPainter(dc, bounds, client.right - client.left, client.bottom - client.top, surface->target.monitor);
+        return;
+    }
     SetDCBrushColor(dc, kTestColor);
     FillRect(dc, &bounds, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
@@ -196,33 +236,47 @@ BOOL CALLBACK AttachMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM parameter) {
     const auto& pass = *reinterpret_cast<const MonitorPass*>(parameter);
     MONITORINFO info{};
     info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) return FALSE;
+    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
 
     RECT placement{};
     const HWND parent = FindMonitorParent(pass.layers, info.rcMonitor, placement);
-    if (!parent) return FALSE;
+    if (!parent) return TRUE;
     auto* surface = static_cast<Surface*>(HeapAlloc(GetProcessHeap(), 0, sizeof(Surface)));
     if (!surface) return FALSE;
     const bool raised = pass.layers.raisedWorker != nullptr;
     surface->window = CreateSurface(pass.instance, parent, raised);
-    surface->next = surfaces;
-    surfaces = surface;
-    if (!surface->window) return FALSE;
+    if (!surface->window) { HeapFree(GetProcessHeap(), 0, surface); return TRUE; }
 
     const HWND insertAfter = raised ? pass.layers.iconView : HWND_BOTTOM;
     const UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
-    if (!SetWindowPos(surface->window, insertAfter, placement.left, placement.top,
-                      placement.right - placement.left, placement.bottom - placement.top, flags)) {
-        return FALSE;
-    }
     RECT actual{};
-    if (!GetWindowRect(surface->window, &actual) || !EqualRect(&actual, &info.rcMonitor)) return FALSE;
+    if (!SetWindowPos(surface->window, insertAfter, placement.left, placement.top,
+                      placement.right - placement.left, placement.bottom - placement.top, flags) ||
+        !GetWindowRect(surface->window, &actual) || !EqualRect(&actual, &info.rcMonitor)) {
+        DestroyWindow(surface->window);
+        HeapFree(GetProcessHeap(), 0, surface);
+        return TRUE;
+    }
     surface->target = {surface->window, monitor, static_cast<UINT>(actual.right - actual.left),
-                       static_cast<UINT>(actual.bottom - actual.top)};
+                       static_cast<UINT>(actual.bottom - actual.top), false};
+    SetWindowLongPtrW(surface->window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface));
+    surface->next = surfaces;
+    surfaces = surface;
     return TRUE;
 }
 
 } // namespace
+
+UINT ReadDisplays(DisplayOutput (&outputs)[kMaxDisplays]) {
+    DisplayScan scan{outputs, 0};
+    if (!EnumDisplayMonitors(nullptr, nullptr, ReadDisplay, reinterpret_cast<LPARAM>(&scan))) return 0;
+    for (UINT i = 0; i < scan.count; ++i) {
+        if (!outputs[i].primary) continue;
+        if (i) { const DisplayOutput first = outputs[0]; outputs[0] = outputs[i]; outputs[i] = first; }
+        break;
+    }
+    return scan.count;
+}
 
 bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show) {
     if (surfaces) return true;
@@ -259,9 +313,12 @@ bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show) {
     return false;
 }
 
-bool RevealDesktop() {
+bool RevealDesktop(DesktopReady ready) {
     if (!surfaces) return false;
     for (const Surface* surface = surfaces; surface; surface = surface->next) {
+        const bool wanted = !ready || ready(surface->target.monitor);
+        if (wanted == (IsWindowVisible(surface->window) != FALSE)) continue;
+        if (!wanted) { ShowWindow(surface->window, SW_HIDE); continue; }
         if (!SetWindowPos(surface->window, nullptr, 0, 0, 0, 0,
                           SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
             !IsWindowVisible(surface->window) ||
@@ -283,10 +340,30 @@ DesktopTarget* CopyDesktopTargets(UINT& count) {
     return copy;
 }
 
-void RepaintDesktop() {
+void RepaintDesktop(DesktopReady ready) {
     for (const Surface* surface = surfaces; surface; surface = surface->next) {
-        InvalidateRect(surface->window, nullptr, FALSE);
+        if (!surface->target.covered && IsWindowVisible(surface->window) && (!ready || ready(surface->target.monitor)))
+            InvalidateRect(surface->window, nullptr, FALSE);
     }
+}
+
+bool SetDesktopCoverage(HRGN covered) {
+    if (!surfaces) return false;
+    const HRGN target = covered ? CreateRectRgn(0, 0, 0, 0) : nullptr;
+    const HRGN remainder = target ? CreateRectRgn(0, 0, 0, 0) : nullptr;
+    bool changed = false;
+    for (Surface* surface = surfaces; surface; surface = surface->next) {
+        MONITORINFO monitor{sizeof(monitor)};
+        const bool paused = remainder && GetMonitorInfoW(surface->target.monitor, &monitor) &&
+            RegionCoversRect(covered, target, remainder, monitor.rcMonitor);
+        if (surface->target.covered == paused) continue;
+        surface->target.covered = paused;
+        changed = true;
+        if (!paused) InvalidateRect(surface->window, nullptr, FALSE);
+    }
+    if (remainder) DeleteObject(remainder);
+    if (target) DeleteObject(target);
+    return changed;
 }
 
 void DetachDesktop() {

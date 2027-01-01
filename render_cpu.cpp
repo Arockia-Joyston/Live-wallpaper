@@ -78,10 +78,10 @@ public:
     ~Nv12Lock() {
         if (twoDimensional_) {
             const HRESULT unlocked = view_->Unlock2D();
-            if (FAILED(unlocked)) OutputDebugStringW(L"Lumen: NV12 2D unlock failed\n");
+            if (FAILED(unlocked)) OutputDebugStringW(L"Motile: NV12 2D unlock failed\n");
         } else if (locked_) {
             const HRESULT unlocked = buffer_->Unlock();
-            if (FAILED(unlocked)) OutputDebugStringW(L"Lumen: NV12 buffer unlock failed\n");
+            if (FAILED(unlocked)) OutputDebugStringW(L"Motile: NV12 buffer unlock failed\n");
         }
     }
     bool Lock(IMFSample* sample, const VideoFormat& format) {
@@ -174,16 +174,41 @@ void ConvertSixteen(const BYTE* luma, const BYTE* chroma, const ColorTable& colo
     ConvertEight(_mm_unpackhi_epi8(y, _mm_setzero_si128()), _mm_unpackhi_epi16(u, u), _mm_unpackhi_epi16(v, v), color, output + 8);
 }
 
+void ConvertEightHalf(const BYTE* luma, const BYTE* chroma, const ColorTable& color, DWORD* output) {
+    const __m128i y = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(luma)), _mm_set1_epi16(255));
+    const __m128i uv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(chroma));
+    const __m128i midpoint = _mm_set1_epi16(128);
+    const __m128i u = _mm_sub_epi16(_mm_and_si128(uv, _mm_set1_epi16(255)), midpoint);
+    const __m128i v = _mm_sub_epi16(_mm_srli_epi16(uv, 8), midpoint);
+    ConvertEight(y, u, v, color, output);
+}
+
+void ConvertEightScaled(const BYTE* luma, const BYTE* chroma, const UINT* xMap, const ColorTable& color, DWORD* output) {
+    const __m128i y = _mm_set_epi16(
+        luma[xMap[7]], luma[xMap[6]], luma[xMap[5]], luma[xMap[4]],
+        luma[xMap[3]], luma[xMap[2]], luma[xMap[1]], luma[xMap[0]]);
+    const __m128i uRaw = _mm_set_epi16(
+        chroma[xMap[7] & ~1u], chroma[xMap[6] & ~1u], chroma[xMap[5] & ~1u], chroma[xMap[4] & ~1u],
+        chroma[xMap[3] & ~1u], chroma[xMap[2] & ~1u], chroma[xMap[1] & ~1u], chroma[xMap[0] & ~1u]);
+    const __m128i vRaw = _mm_set_epi16(
+        chroma[xMap[7] | 1u], chroma[xMap[6] | 1u], chroma[xMap[5] | 1u], chroma[xMap[4] | 1u],
+        chroma[xMap[3] | 1u], chroma[xMap[2] | 1u], chroma[xMap[1] | 1u], chroma[xMap[0] | 1u]);
+    const __m128i midpoint = _mm_set1_epi16(128);
+    ConvertEight(y, _mm_sub_epi16(uRaw, midpoint), _mm_sub_epi16(vRaw, midpoint), color, output);
+}
+
 void TuneDecoder(IMFSourceReader* reader) {
     MfPtr<IMFTransform> decoder;
     MfPtr<IMFAttributes> attributes;
     if (FAILED(reader->GetServiceForStream(kVideoStream, GUID{}, IID_PPV_ARGS(decoder.Put()))) ||
         FAILED(decoder->GetAttributes(attributes.Put()))) return;
-    const HRESULT threads = attributes->SetUINT32(CODECAPI_AVDecNumWorkerThreads, 1);
-    if (FAILED(threads)) OutputDebugStringW(L"Lumen: decoder thread count override unavailable\n");
+    const HRESULT threads = attributes->SetUINT32(CODECAPI_AVDecNumWorkerThreads, 2);
+    if (FAILED(threads)) OutputDebugStringW(L"Motile: decoder thread count override unavailable\n");
+    const HRESULT samples = attributes->SetUINT32(MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 3);
+    if (FAILED(samples)) OutputDebugStringW(L"Motile: decoder output pool override unavailable\n");
     const HRESULT priority = attributes->SetUINT32(CODECAPI_AVPriorityControl,
                                                     static_cast<UINT32>(THREAD_PRIORITY_BELOW_NORMAL));
-    if (FAILED(priority)) OutputDebugStringW(L"Lumen: decoder thread priority override unavailable\n");
+    if (FAILED(priority)) OutputDebugStringW(L"Motile: decoder thread priority override unavailable\n");
 }
 
 DWORD ColorByte(int scaled) {
@@ -244,7 +269,7 @@ void ComputeFitRects(const VideoFormat& format, FitMode fit, LONG width, LONG he
 CpuReader::~CpuReader() {
     reader_.Reset();
     stream_.Reset();
-    if (shutdown_ && FAILED(shutdown_())) OutputDebugStringW(L"Lumen: Media Foundation shutdown failed\n");
+    if (shutdown_ && FAILED(shutdown_())) OutputDebugStringW(L"Motile: Media Foundation shutdown failed\n");
     if (readWrite_) FreeLibrary(readWrite_);
     if (platform_) FreeLibrary(platform_);
 }
@@ -356,28 +381,35 @@ HRESULT CpuReader::Seek(LONGLONG time) {
 struct CpuFrames::Target {
     Target* next = nullptr;
     LONG width = 0, height = 0, liteWidth = 0, liteHeight = 0;
-    Dib output, lite;
+    Dib output;
     RECT source{}, dest{};
     UINT* xMap = nullptr;
     ColorTable color;
+    bool covered = false;
 
-    ~Target() { if (xMap) HeapFree(GetProcessHeap(), 0, xMap); }
+    ~Target() {
+        if (xMap) HeapFree(GetProcessHeap(), 0, xMap);
+    }
 
-    bool Prepare(const VideoFormat& video, const Settings& settings) {
-        const UINT percent = static_cast<UINT>(EffectiveResolution(settings));
+    bool Prepare(const VideoFormat& video, FitMode fit, UINT percent) {
         liteWidth = Positive(width * static_cast<LONG>(percent) / 100);
         liteHeight = Positive(height * static_cast<LONG>(percent) / 100);
-        FitRects(video, settings.fit, width, height, source, dest);
+        RECT outputRect{};
+        FitRects(video, fit, width, height, source, outputRect);
+        dest = outputRect;
         dest.left = dest.left * liteWidth / width;
         dest.right = dest.right * liteWidth / width;
         dest.top = dest.top * liteHeight / height;
         dest.bottom = dest.bottom * liteHeight / height;
+        if (dest.left >= liteWidth) dest.left = liteWidth - 1;
+        if (dest.top >= liteHeight) dest.top = liteHeight - 1;
         if (dest.right <= dest.left) dest.right = dest.left + 1;
         if (dest.bottom <= dest.top) dest.bottom = dest.top + 1;
+        if (dest.right > liteWidth) dest.right = liteWidth;
+        if (dest.bottom > liteHeight) dest.bottom = liteHeight;
         const LONG drawWidth = dest.right - dest.left;
         xMap = static_cast<UINT*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(drawWidth) * sizeof(*xMap)));
-        if (!xMap || !output.Create(width, height)) return false;
-        if ((liteWidth != width || liteHeight != height) && !lite.Create(liteWidth, liteHeight)) return false;
+        if (!xMap || !output.Create(liteWidth, liteHeight)) return false;
         for (LONG x = 0; x < drawWidth; ++x) {
             xMap[x] = static_cast<UINT>(source.left + x * (source.right - source.left) / drawWidth);
         }
@@ -385,35 +417,69 @@ struct CpuFrames::Target {
         return true;
     }
 
-    bool Render(const Nv12Lock& input) {
-        auto* pixels = lite.pixels ? lite.pixels : output.pixels;
+    void ConvertRow(const Nv12Lock& input, LONG sy, DWORD* out) const {
         const LONG drawWidth = dest.right - dest.left;
-        const LONG drawHeight = dest.bottom - dest.top;
-        const bool contiguous = source.right - source.left == drawWidth && source.left % 2 == 0;
-        for (LONG y = 0; y < drawHeight; ++y) {
-            const LONG sy = source.top + y * (source.bottom - source.top) / drawHeight;
-            const BYTE* luma = input.data + static_cast<SIZE_T>(sy) * input.stride;
-            const BYTE* uv = input.chroma + static_cast<SIZE_T>(sy / 2) * input.stride;
-            DWORD* out = pixels + static_cast<SIZE_T>(dest.top + y) * liteWidth + dest.left;
-            LONG x = 0;
-            if (contiguous) {
-                for (; x + 16 <= drawWidth; x += 16) {
-                    const LONG offset = source.left + x;
-                    ConvertSixteen(luma + offset, uv + offset, color, out + x);
-                }
+        const LONG sourceWidth = source.right - source.left;
+        const BYTE* luma = input.data + static_cast<SIZE_T>(sy) * input.stride;
+        const BYTE* uv = input.chroma + static_cast<SIZE_T>(sy / 2) * input.stride;
+        LONG x = 0;
+        if (sourceWidth == drawWidth && (source.left & 1) == 0) {
+            for (; x + 16 <= drawWidth; x += 16) {
+                const LONG offset = source.left + x;
+                ConvertSixteen(luma + offset, uv + offset, color, out + x);
             }
-            for (; x < drawWidth; ++x) {
-                const UINT sx = xMap[x];
-                const BYTE u = uv[sx & ~1u];
-                const BYTE v = uv[sx | 1u];
-                const int value = color.y[luma[sx]];
-                out[x] = ColorByte(value + color.blue[u]) | (ColorByte(value + color.greenU[u] + color.greenV[v]) << 8) |
-                         (ColorByte(value + color.red[v]) << 16);
+        } else if (sourceWidth == drawWidth * 2 && (source.left & 1) == 0) {
+            for (; x + 8 <= drawWidth; x += 8) {
+                const LONG offset = source.left + x * 2;
+                ConvertEightHalf(luma + offset, uv + offset, color, out + x);
+            }
+        } else {
+            for (; x + 8 <= drawWidth; x += 8) {
+                ConvertEightScaled(luma, uv, xMap + x, color, out + x);
             }
         }
-        return !lite.dc || (StretchBlt(output.dc, 0, 0, width, height, lite.dc, 0, 0, liteWidth, liteHeight, SRCCOPY) && GdiFlush());
+        for (; x < drawWidth; ++x) {
+            const UINT sx = xMap[x];
+            const BYTE u = uv[sx & ~1u];
+            const BYTE v = uv[sx | 1u];
+            const int value = color.y[luma[sx]];
+            out[x] = ColorByte(value + color.blue[u]) | (ColorByte(value + color.greenU[u] + color.greenV[v]) << 8) |
+                     (ColorByte(value + color.red[v]) << 16);
+        }
+    }
+
+    void Render(const Nv12Lock& input) {
+        const LONG drawHeight = dest.bottom - dest.top;
+        for (LONG y = 0; y < drawHeight; ++y) {
+            const LONG sy = source.top + y * (source.bottom - source.top) / drawHeight;
+            ConvertRow(input, sy, output.pixels + static_cast<SIZE_T>(dest.top + y) * liteWidth + dest.left);
+        }
     }
 };
+
+HBITMAP DecodeCpuThumbnail(const wchar_t* path, HANDLE cancelled) {
+    CpuReader reader;
+    if (FAILED(reader.Open(path))) return nullptr;
+    MfPtr<IMFSample> sample;
+    for (UINT read = 0; read < 16 && WaitForSingleObject(cancelled, 0) == WAIT_TIMEOUT; ++read) {
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        if (FAILED(reader.Read(flags, time, sample)) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+        if (!sample.Get()) continue;
+        CpuFrames::Target target{};
+        target.width = 192;
+        target.height = 108;
+        Nv12Lock input;
+        if (!input.Lock(sample.Get(), reader.Format()) || !target.Prepare(reader.Format(), FitMode::Fill, 100)) break;
+        target.Render(input);
+        if (SelectObject(target.output.dc, target.output.previous) == HGDI_ERROR) break;
+        target.output.previous = nullptr;
+        const HBITMAP result = target.output.bitmap;
+        target.output.bitmap = nullptr;
+        return result;
+    }
+    return nullptr;
+}
 
 CpuFrames::~CpuFrames() { Clear(); }
 
@@ -428,10 +494,12 @@ void CpuFrames::Clear() {
 
 BOOL CALLBACK CpuFrames::AddMonitor(HMONITOR, HDC, LPRECT bounds, LPARAM parameter) {
     auto& frames = *reinterpret_cast<CpuFrames*>(parameter);
-    const LONG width = bounds->right - bounds->left;
-    const LONG height = bounds->bottom - bounds->top;
+    return frames.AddSize(bounds->right - bounds->left, bounds->bottom - bounds->top);
+}
+
+bool CpuFrames::AddSize(LONG width, LONG height) {
     if (width <= 0 || height <= 0 || width > static_cast<LONG>(kMaxFrameSide) || height > static_cast<LONG>(kMaxFrameSide)) return FALSE;
-    for (const Target* target = frames.targets_; target; target = target->next) {
+    for (const Target* target = targets_; target; target = target->next) {
         if (target->width == width && target->height == height) return TRUE;
     }
     void* memory = HeapAlloc(GetProcessHeap(), 0, sizeof(Target));
@@ -439,32 +507,88 @@ BOOL CALLBACK CpuFrames::AddMonitor(HMONITOR, HDC, LPRECT bounds, LPARAM paramet
     auto* target = new (memory) Target{};
     target->width = width;
     target->height = height;
-    target->next = frames.targets_;
-    frames.targets_ = target;
+    target->next = targets_;
+    targets_ = target;
     return TRUE;
 }
 
-bool CpuFrames::Render(IMFSample* sample, const VideoFormat& video, const Settings& settings) {
+bool CpuFrames::Render(IMFSample* sample, const VideoFormat& video, const Settings& settings,
+                       const DesktopTarget* layout, UINT layoutCount) {
+    if (targets_ && (video.width != preparedFormat_.width || video.height != preparedFormat_.height ||
+        !EqualRect(&video.aperture, &preparedFormat_.aperture) || video.aspectNumerator != preparedFormat_.aspectNumerator ||
+        video.aspectDenominator != preparedFormat_.aspectDenominator || video.bt709 != preparedFormat_.bt709 ||
+        video.fullRange != preparedFormat_.fullRange)) {
+        Clear();
+    }
     if (!targets_) {
-        if (!EnumDisplayMonitors(nullptr, nullptr, AddMonitor, reinterpret_cast<LPARAM>(this)) || !targets_) return false;
+        if (layoutCount) {
+            for (UINT i = 0; i < layoutCount; ++i) {
+                if (!AddSize(static_cast<LONG>(layout[i].width), static_cast<LONG>(layout[i].height))) return false;
+            }
+        } else if (!EnumDisplayMonitors(nullptr, nullptr, AddMonitor, reinterpret_cast<LPARAM>(this)) || !targets_) return false;
         for (Target* target = targets_; target; target = target->next) {
-            if (!target->Prepare(video, settings)) return false;
+            if (!target->Prepare(video, settings.fit, static_cast<UINT>(EffectiveResolution(settings)))) return false;
         }
+        preparedFormat_ = video;
     }
     Nv12Lock input;
     if (!input.Lock(sample, video)) return false;
     for (Target* target = targets_; target; target = target->next) {
-        if (!target->Render(input)) return false;
+        if (!target->covered) target->Render(input);
     }
     return true;
 }
 
+void CpuFrames::ApplyCoverage(const DesktopTarget* monitors, UINT count) {
+    for (Target* frame = targets_; frame; frame = frame->next) {
+        bool matched = false;
+        bool covered = true;
+        for (UINT i = 0; i < count; ++i) {
+            if (monitors[i].width == static_cast<UINT>(frame->width) && monitors[i].height == static_cast<UINT>(frame->height)) {
+                matched = true;
+                covered &= monitors[i].covered;
+            }
+        }
+        frame->covered = matched && covered;
+    }
+}
+
 bool CpuFrames::Paint(HDC dc, const RECT& area, LONG width, LONG height) const {
     for (const Target* target = targets_; target; target = target->next) {
-        if (target->width == width && target->height == height) {
+        if (target->width != width || target->height != height) continue;
+        if (target->liteWidth == width && target->liteHeight == height) {
             return BitBlt(dc, area.left, area.top, area.right - area.left, area.bottom - area.top,
                           target->output.dc, area.left, area.top, SRCCOPY) && GdiFlush();
         }
+        const int saved = SaveDC(dc);
+        if (!saved) return false;
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        SetStretchBltMode(dc, COLORONCOLOR);
+        const bool ok = StretchBlt(dc, 0, 0, width, height, target->output.dc, 0, 0,
+                                   target->liteWidth, target->liteHeight, SRCCOPY) != FALSE;
+        RestoreDC(dc, saved);
+        return ok && GdiFlush();
     }
     return false;
+}
+
+HBITMAP CpuFrames::CapturePreview() const {
+    if (!targets_ || !targets_->output.dc) return nullptr;
+    constexpr LONG width = 192, height = 108;
+    const auto& frame = *targets_;
+    Dib preview;
+    if (!preview.Create(width, height)) return nullptr;
+    const LONG fitWidth = MulDiv(frame.liteHeight, width, height);
+    const LONG fitHeight = MulDiv(frame.liteWidth, height, width);
+    const LONG sourceWidth = fitWidth < frame.liteWidth ? fitWidth : frame.liteWidth;
+    const LONG sourceHeight = fitHeight < frame.liteHeight ? fitHeight : frame.liteHeight;
+    SetStretchBltMode(preview.dc, COLORONCOLOR);
+    if (!StretchBlt(preview.dc, 0, 0, width, height, frame.output.dc, (frame.liteWidth - sourceWidth) / 2,
+                    (frame.liteHeight - sourceHeight) / 2, sourceWidth, sourceHeight, SRCCOPY) || !GdiFlush()) return nullptr;
+    const HGDIOBJ selected = SelectObject(preview.dc, preview.previous);
+    if (!selected || selected == HGDI_ERROR) return nullptr;
+    const HBITMAP bitmap = preview.bitmap;
+    preview.previous = nullptr;
+    preview.bitmap = nullptr;
+    return bitmap;
 }

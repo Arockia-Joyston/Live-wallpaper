@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settings.h"
+#include "desktop.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -34,6 +35,7 @@ struct VideoFormat {
 };
 
 bool IsLocalMp4Path(const wchar_t* path);
+HBITMAP DecodeCpuThumbnail(const wchar_t* path, HANDLE cancelled);
 void ComputeFitRects(const VideoFormat& format, FitMode fit, LONG width, LONG height, RECT& source, RECT& destination);
 
 class CpuReader {
@@ -63,11 +65,17 @@ public:
     ~CpuFrames();
     CpuFrames(const CpuFrames&) = delete;
     CpuFrames& operator=(const CpuFrames&) = delete;
-    bool Render(IMFSample* sample, const VideoFormat& format, const Settings& settings);
+    bool Render(IMFSample* sample, const VideoFormat& format, const Settings& settings,
+                const DesktopTarget* layout = nullptr, UINT layoutCount = 0);
+    void ApplyCoverage(const DesktopTarget* monitors, UINT count);
     bool Paint(HDC dc, const RECT& area, LONG width, LONG height) const;
+    HBITMAP CapturePreview() const;
     void Clear();
 private:
+    friend HBITMAP DecodeCpuThumbnail(const wchar_t* path, HANDLE cancelled);
     struct Target;
     static BOOL CALLBACK AddMonitor(HMONITOR monitor, HDC, LPRECT bounds, LPARAM parameter);
+    bool AddSize(LONG width, LONG height);
     Target* targets_ = nullptr;
+    VideoFormat preparedFormat_;
 };

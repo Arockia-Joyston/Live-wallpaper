@@ -1,3 +1,11 @@
 /build/
 /.lumen-*
 /lumen.ini
+/motile.ini
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.user
+.vs/

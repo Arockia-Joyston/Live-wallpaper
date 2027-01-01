@@ -101,6 +101,8 @@ public:
         return true;
     }
 
+    void ResetBaseline() { sampled_ = false; }
+
 private:
     bool Read(UINT64& total) const {
         total = 0;
@@ -158,22 +160,27 @@ struct IntegratedPlayback::State {
     bool muted = true;
     bool committed = false;
 
-    ~State() {
-        if (engine.Get() && FAILED(engine->Shutdown())) OutputDebugStringW(L"Lumen: Media Engine shutdown failed\n");
+    void CloseDecoder() {
+        if (engine.Get() && FAILED(engine->Shutdown())) OutputDebugStringW(L"Motile: Media Engine shutdown failed\n");
         engine.Reset();
-        if (events) events->Release();
+        if (events) { events->Release(); events = nullptr; }
         stream.Reset();
         manager.Reset();
+        probe.Reset();
+        if (shutdown && FAILED(shutdown())) OutputDebugStringW(L"Motile: Media Foundation shutdown failed\n");
+        shutdown = nullptr;
+    }
+
+    ~State() {
+        CloseDecoder();
         while (chains) {
             Chain* next = chains->next;
             delete chains;
             chains = next;
         }
-        if (compositor.Get() && FAILED(compositor->Commit())) OutputDebugStringW(L"Lumen: composition cleanup failed\n");
+        if (compositor.Get() && FAILED(compositor->Commit())) OutputDebugStringW(L"Motile: composition cleanup failed\n");
         compositor.Reset();
-        probe.Reset();
         device.Reset();
-        if (shutdown && FAILED(shutdown())) OutputDebugStringW(L"Lumen: Media Foundation shutdown failed\n");
     }
 };
 
@@ -195,15 +202,7 @@ HRESULT IntegratedPlayback::Open(const Settings& settings, const VideoFormat& fo
         !state->mf.Load(L"mfplat.dll") || !state->automation.Load(L"oleaut32.dll")) return HRESULT_FROM_WIN32(GetLastError());
     const auto makeDevice = Export<decltype(&D3D11CreateDevice)>(state->d3d.handle, "D3D11CreateDevice");
     const auto makeComposition = Export<decltype(&DCompositionCreateDevice)>(state->composition.handle, "DCompositionCreateDevice");
-    const auto startup = Export<decltype(&MFStartup)>(state->mf.handle, "MFStartup");
-    const auto shutdown = Export<decltype(&MFShutdown)>(state->mf.handle, "MFShutdown");
-    const auto makeManager = Export<decltype(&MFCreateDXGIDeviceManager)>(state->mf.handle, "MFCreateDXGIDeviceManager");
-    const auto makeAttributes = Export<decltype(&MFCreateAttributes)>(state->mf.handle, "MFCreateAttributes");
-    const auto makeFile = Export<decltype(&MFCreateFile)>(state->mf.handle, "MFCreateFile");
-    const auto allocString = Export<decltype(&SysAllocString)>(state->automation.handle, "SysAllocString");
-    const auto freeString = Export<decltype(&SysFreeString)>(state->automation.handle, "SysFreeString");
-    if (!makeDevice || !makeComposition || !startup || !shutdown || !makeManager || !makeAttributes ||
-        !makeFile || !allocString || !freeString) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (!makeDevice || !makeComposition) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
 
     // This is the sole device creation site. The explicit adapter passed the descriptor and output gates.
     IDXGIAdapter1* const approved = state->adapter.Adapter();
@@ -223,9 +222,32 @@ HRESULT IntegratedPlayback::Open(const Settings& settings, const VideoFormat& fo
     if (FAILED(hr = state->device->QueryInterface(IID_PPV_ARGS(guard.Put())))) return hr;
     guard->SetMultithreadProtected(TRUE);
     if (FAILED(hr = makeComposition(dxgiDevice.Get(), IID_PPV_ARGS(state->compositor.Put())))) return hr;
+    return ResumeDecoder(settings, format, position);
+}
+
+void IntegratedPlayback::ReleaseDecoder() { state_->CloseDecoder(); }
+
+HRESULT IntegratedPlayback::ResumeDecoder(const Settings& settings, const VideoFormat& format, LONGLONG position) {
+    auto* state = state_;
+    const auto startup = Export<decltype(&MFStartup)>(state->mf.handle, "MFStartup");
+    const auto shutdown = Export<decltype(&MFShutdown)>(state->mf.handle, "MFShutdown");
+    const auto makeManager = Export<decltype(&MFCreateDXGIDeviceManager)>(state->mf.handle, "MFCreateDXGIDeviceManager");
+    const auto makeAttributes = Export<decltype(&MFCreateAttributes)>(state->mf.handle, "MFCreateAttributes");
+    const auto makeFile = Export<decltype(&MFCreateFile)>(state->mf.handle, "MFCreateFile");
+    const auto allocString = Export<decltype(&SysAllocString)>(state->automation.handle, "SysAllocString");
+    const auto freeString = Export<decltype(&SysFreeString)>(state->automation.handle, "SysFreeString");
+    if (!startup || !shutdown || !makeManager || !makeAttributes || !makeFile || !allocString || !freeString) {
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    const HRESULT removed = state->device->GetDeviceRemovedReason();
+    if (FAILED(removed)) return removed;
+    state->counters.ResetBaseline();
+    state->muted = true;
+    state->volume = 0;
 
     UINT token = 0;
-    if (FAILED(hr = startup(MF_VERSION, MFSTARTUP_NOSOCKET))) return hr;
+    HRESULT hr = startup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(hr)) return hr;
     state->shutdown = shutdown;
     if (FAILED(hr = makeManager(&token, state->manager.Put())) ||
         FAILED(hr = state->manager->ResetDevice(state->device.Get(), token))) return hr;
@@ -252,7 +274,7 @@ HRESULT IntegratedPlayback::Open(const Settings& settings, const VideoFormat& fo
         FAILED(hr = media->SetString(MF_BYTESTREAM_CONTENT_TYPE, L"video/mp4"))) {
         return hr;
     }
-    const BSTR localHint = allocString(L"lumen.mp4");
+    const BSTR localHint = allocString(L"motile.mp4");
     if (!localHint) return E_OUTOFMEMORY;
     hr = state->engine->SetSourceFromByteStream(state->stream.Get(), localHint);
     freeString(localHint);
@@ -328,7 +350,7 @@ HRESULT IntegratedPlayback::Bind(const DesktopTarget* monitors, UINT count, cons
     return S_OK;
 }
 
-HRESULT IntegratedPlayback::Frame() {
+HRESULT IntegratedPlayback::Frame(bool probeOnly) {
     auto& state = *state_;
     const HRESULT error = state.events->Error();
     if (FAILED(error)) return error;
@@ -344,7 +366,7 @@ HRESULT IntegratedPlayback::Frame() {
     LONGLONG timestamp = 0;
     HRESULT hr = state.engine->OnVideoStreamTick(&timestamp);
     if (hr != S_OK) return hr;
-    if (!state.chains) {
+    if (probeOnly || !state.chains) {
         D3D11_TEXTURE2D_DESC description{};
         state.probe->GetDesc(&description);
         const RECT area{0, 0, static_cast<LONG>(description.Width), static_cast<LONG>(description.Height)};
@@ -352,6 +374,7 @@ HRESULT IntegratedPlayback::Frame() {
     }
     if (!state.adapter.Factory()->IsCurrent()) return DXGI_ERROR_DEVICE_RESET;
     for (Chain* chain = state.chains; chain; chain = chain->next) {
+        if (chain->desktop.covered) continue;
         if (MonitorFromWindow(chain->desktop.window, MONITOR_DEFAULTTONULL) != chain->desktop.monitor) {
             return DXGI_ERROR_DEVICE_RESET;
         }
@@ -366,9 +389,34 @@ HRESULT IntegratedPlayback::Frame() {
         hr = state.compositor->Commit();
         if (FAILED(hr)) return hr;
         state.committed = true;
-        state.probe.Reset();
     }
     return S_OK;
+}
+
+bool IntegratedPlayback::HasTargets() const { return state_ && state_->chains; }
+
+HRESULT IntegratedPlayback::Rebind(const DesktopTarget* monitors, UINT count) {
+    if (!count || !monitors) return E_INVALIDARG;
+    auto& state = *state_;
+    bool changed = false;
+    UINT matched = 0;
+    for (Chain* chain = state.chains; chain; chain = chain->next) {
+        const DesktopTarget* next = nullptr;
+        for (UINT i = 0; i < count; ++i) {
+            if (monitors[i].monitor == chain->desktop.monitor) { next = &monitors[i]; break; }
+        }
+        if (!next || next->width != chain->desktop.width || next->height != chain->desktop.height) return DXGI_ERROR_DEVICE_RESET;
+        if (next->window != chain->desktop.window) {
+            if (!state.adapter.Drives(next->monitor) || !IsWindow(next->window)) return DXGI_ERROR_DEVICE_RESET;
+            HRESULT hr = state.compositor->CreateTargetForHwnd(next->window, TRUE, chain->target.Put());
+            if (FAILED(hr) || FAILED(hr = chain->target->SetRoot(chain->visual.Get()))) return hr;
+            changed = true;
+        }
+        chain->desktop = *next;
+        ++matched;
+    }
+    if (matched != count) return DXGI_ERROR_DEVICE_RESET;
+    return changed ? state.compositor->Commit() : S_OK;
 }
 
 HRESULT IntegratedPlayback::Pause(bool paused) { return paused ? state_->engine->Pause() : state_->engine->Play(); }

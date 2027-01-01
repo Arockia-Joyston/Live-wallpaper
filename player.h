@@ -21,12 +21,26 @@ struct PlayerView {
     UINT effectiveFps = 0;
     Resolution effectiveResolution = Resolution::Auto;
     wchar_t adapter[128]{};
+    bool deepIdle = false;
+    bool partialFailure = false;
 };
 
-bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated = false);
-void SetPlayerPaused(bool paused);
+struct PlayerRoute {
+    DesktopTarget display;
+    const wchar_t* path;
+    bool primary;
+};
+
+bool ConfigurePlayer(HWND controller, const Settings& settings, bool paused, bool resumeIntegrated = false, bool limitFps = false);
+bool ConfigurePlayers(HWND controller, const Settings& settings, const PlayerRoute* routes, UINT count,
+                      bool paused, bool resumeIntegrated, bool limitFps);
+void SetPlayerPolicy(bool paused, bool limitFps);
+void RequestPlayerDeepIdle();
 void SetPlayerAudio(bool muted, UINT volume);
 void SetPlayerTargets(DesktopTarget* targets, UINT count);
 PlayerView ReadPlayerView();
-bool PaintPlayerFrame(HDC dc, const RECT& area, LONG width, LONG height);
+bool PaintPlayerFrame(HDC dc, const RECT& area, LONG width, LONG height, HMONITOR monitor = nullptr);
+bool PlayerHasFrame(HMONITOR monitor);
+bool PlayerUsesCpuOn(HMONITOR monitor);
+HBITMAP CapturePlayerPreview(const wchar_t* path);
 bool StopPlayer();

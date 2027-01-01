@@ -7,21 +7,67 @@
 namespace {
 
 constexpr DWORD kPathChars = 32768;
-constexpr wchar_t kIniName[] = L"lumen.ini";
+constexpr wchar_t kIniName[] = L"motile.ini";
+constexpr wchar_t kLegacyIni[] = L"lumen.ini";
 constexpr wchar_t kProfileSection[] = L"Performance";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValue[] = L"Lumen";
+constexpr wchar_t kRunValue[] = L"Motile";
+constexpr wchar_t kLegacyRunValue[] = L"Lumen";
 wchar_t executable[kPathChars];
 wchar_t ini[kPathChars];
 bool canSave;
+wchar_t* library[kLibraryCapacity];
+bool volatileLibrary[kLibraryCapacity];
+
+void LibraryKey(UINT slot, wchar_t (&key)[12]) { swprintf_s(key, L"Video%u", slot + 1); }
+
+void MonitorSection(UINT64 identity, wchar_t (&section)[25]) {
+    swprintf_s(section, L"Monitor.%016llX", static_cast<unsigned long long>(identity));
+}
+
+wchar_t* CopyVideoPath(const wchar_t* path) {
+    const SIZE_T bytes = (wcslen(path) + 1) * sizeof(wchar_t);
+    auto* copy = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+    if (copy) memcpy(copy, path, bytes);
+    return copy;
+}
+
+void ReadVideoLibrary(const wchar_t* activePath) {
+    auto* path = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, kVideoPathChars * sizeof(wchar_t)));
+    if (!path) return;
+    for (UINT slot = 0; slot < kLibraryCapacity; ++slot) {
+        wchar_t key[12];
+        LibraryKey(slot, key);
+        const DWORD length = GetPrivateProfileStringW(L"Library", key, L"", path, kVideoPathChars, ini);
+        if (length && length < kVideoPathChars - 1 && FindLibraryVideo(path) == kLibraryCapacity) {
+            library[slot] = CopyVideoPath(path);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, path);
+    if (*activePath && FindLibraryVideo(activePath) == kLibraryCapacity) {
+        for (UINT slot = 0; slot < kLibraryCapacity; ++slot) {
+            if (library[slot]) continue;
+            library[slot] = CopyVideoPath(activePath);
+            volatileLibrary[slot] = library[slot] != nullptr;
+            break;
+        }
+    }
+}
 
 bool WriteOption(const wchar_t* section, const wchar_t* key, UINT number) {
     wchar_t value[12];
     return canSave && swprintf_s(value, L"%u", number) >= 0 && WritePrivateProfileStringW(section, key, value, ini);
 }
 
-bool PrepareIni() {
+bool PrepareIni(const wchar_t* legacy) {
     if (wcscat_s(ini, kIniName)) return false;
+    if (CopyFileW(legacy, ini, TRUE)) {
+        const DWORD attributes = GetFileAttributesW(ini);
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY)) {
+            const DWORD writable = attributes & ~FILE_ATTRIBUTE_READONLY;
+            SetFileAttributesW(ini, writable ? writable : FILE_ATTRIBUTE_NORMAL);
+        }
+    }
     const HANDLE file = CreateFileW(ini, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -42,14 +88,17 @@ bool PrepareConfig() {
     const wchar_t* slash = wcsrchr(executable, L'\\');
     if (!slash) return false;
     const size_t prefix = static_cast<size_t>(slash - executable) + 1;
-    if (wcsncpy_s(ini, executable, prefix) == 0 && PrepareIni()) return true;
+    wchar_t legacy[kPathChars];
+    if (wcsncpy_s(legacy, executable, prefix) == 0 && wcscat_s(legacy, kLegacyIni) == 0 &&
+        wcsncpy_s(ini, executable, prefix) == 0 && PrepareIni(legacy)) return true;
 
     wchar_t appData[MAX_PATH];
     const HRESULT result = SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData);
     if (FAILED(result)) return false;
-    if (wcscpy_s(ini, appData) || wcscat_s(ini, L"\\Lumen")) return false;
+    if (wcscpy_s(ini, appData) || wcscat_s(ini, L"\\Motile") ||
+        swprintf_s(legacy, L"%ls\\Lumen\\%ls", appData, kLegacyIni) < 0) return false;
     if (!CreateDirectoryW(ini, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
-    return wcscat_s(ini, L"\\") == 0 && PrepareIni();
+    return wcscat_s(ini, L"\\") == 0 && PrepareIni(legacy);
 }
 
 UINT ReadOption(const wchar_t* section, const wchar_t* key, UINT fallback) {
@@ -138,6 +187,28 @@ bool MakeRunCommand(wchar_t (&command)[261]) {
     return swprintf_s(command, L"\"%ls\"", executable) >= 0;
 }
 
+bool RunValueMatches(const wchar_t* name, const wchar_t* expected) {
+    wchar_t actual[261];
+    DWORD bytes = sizeof(actual);
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, name, RRF_RT_REG_SZ, nullptr, actual, &bytes) == ERROR_SUCCESS &&
+           CompareStringOrdinal(actual, -1, expected, -1, TRUE) == CSTR_EQUAL;
+}
+
+bool LegacyStartupMatches() {
+    const wchar_t* slash = wcsrchr(executable, L'\\');
+    if (!slash) return false;
+    const size_t prefix = static_cast<size_t>(slash - executable);
+    wchar_t expected[261];
+    if (prefix + ARRAYSIZE(L"\"\\lumen.exe\"") > ARRAYSIZE(expected)) return false;
+    return swprintf_s(expected, L"\"%.*ls\\lumen.exe\"", static_cast<int>(prefix), executable) >= 0 &&
+           RunValueMatches(kLegacyRunValue, expected);
+}
+
+bool DeleteRunValue(const wchar_t* name) {
+    const LSTATUS result = RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, name);
+    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
+}
+
 } // namespace
 
 const wchar_t* ExecutablePath() {
@@ -166,27 +237,37 @@ bool LoadSettings(Settings& settings) {
         settings.resolution = static_cast<Resolution>(resolution);
     }
     settings.muted = ReadOption(L"Playback", L"Muted", 1) != 0;
+    settings.perMonitor = ReadOption(L"Playback", L"PerMonitor", 0) == 1;
     const UINT engine = ReadOption(kProfileSection, L"Engine", 0);
     if (engine <= static_cast<UINT>(RenderEngine::Integrated)) settings.engine = static_cast<RenderEngine>(engine);
     const UINT volume = ReadOption(L"Playback", L"Volume", 100);
     if (volume <= 100) settings.volume = volume;
+    settings.power.rules = ReadOption(L"SmartPause", L"Rules", kPauseOptions) & kPauseOptions;
+    const UINT battery = ReadOption(L"SmartPause", L"OnBattery", 0);
+    const UINT saver = ReadOption(L"SmartPause", L"OnSaver", 2);
+    if (battery <= static_cast<UINT>(BatteryAction::Pause)) settings.power.onBattery = static_cast<BatteryAction>(battery);
+    if (saver <= static_cast<UINT>(BatteryAction::Pause)) settings.power.onSaver = static_cast<BatteryAction>(saver);
+    GetPrivateProfileStringW(L"SmartPause", L"Apps", L"", settings.power.apps, ARRAYSIZE(settings.power.apps), ini);
     const UINT fit = ReadOption(L"Playback", L"Fit", 0);
     if (fit <= static_cast<UINT>(FitMode::Center)) settings.fit = static_cast<FitMode>(fit);
     const DWORD pathLength = GetPrivateProfileStringW(L"Playback", L"Video", L"", settings.videoPath,
                                                       ARRAYSIZE(settings.videoPath), ini);
     if (pathLength >= ARRAYSIZE(settings.videoPath) - 1) settings.videoPath[0] = L'\0';
+    ReadVideoLibrary(settings.videoPath);
     return !firstRun || PersistProfile(settings);
 }
 
 bool SaveProfile(Settings& settings, Profile profile) {
     Settings updated = settings;
     ApplyProfile(updated, profile, false);
-    if (settings.profile == profile && settings.fps == updated.fps && settings.resolution == updated.resolution) {
-        return true;
+    if (settings.profile != profile || settings.fps != updated.fps || settings.resolution != updated.resolution) {
+        if (!PersistProfile(updated)) return false;
+        settings = updated;
     }
-    if (!PersistProfile(updated)) return false;
-    settings = updated;
-    return true;
+    PowerOptions power = settings.power;
+    power.onBattery = profile == Profile::Eco ? BatteryAction::Limit : BatteryAction::Nothing;
+    power.onSaver = BatteryAction::Pause;
+    return SavePowerOptions(settings, power);
 }
 
 bool SaveMute(Settings& settings, bool muted) {
@@ -203,6 +284,86 @@ bool SaveVideo(Settings& settings, const wchar_t* path) {
     if (wcslen(path) >= ARRAYSIZE(settings.videoPath) - 1 || wcspbrk(path, L"\r\n\"")) return false;
     if (!canSave || !WritePrivateProfileStringW(L"Playback", L"Video", *path ? path : nullptr, ini)) return false;
     return wcscpy_s(settings.videoPath, path) == 0;
+}
+
+bool SaveMonitorMode(Settings& settings, bool perMonitor) {
+    if (settings.perMonitor == perMonitor) return true;
+    if (!WriteOption(L"Playback", L"PerMonitor", perMonitor ? 1 : 0)) return false;
+    settings.perMonitor = perMonitor;
+    return true;
+}
+
+bool ReadMonitorVideo(UINT64 identity, wchar_t* path, DWORD capacity) {
+    wchar_t section[25];
+    MonitorSection(identity, section);
+    const DWORD length = canSave ? GetPrivateProfileStringW(section, L"Video", L"", path, capacity, ini) : 0;
+    if (length && length < capacity - 1) return true;
+    *path = L'\0';
+    return false;
+}
+
+bool SaveMonitorVideo(UINT64 identity, const wchar_t* path) {
+    if (!path || wcslen(path) >= kVideoPathChars - 1 || wcspbrk(path, L"\r\n\"")) return false;
+    auto* current = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, kVideoPathChars * sizeof(wchar_t)));
+    if (!current) return false;
+    ReadMonitorVideo(identity, current, kVideoPathChars);
+    const bool same = wcscmp(current, path) == 0;
+    HeapFree(GetProcessHeap(), 0, current);
+    wchar_t section[25];
+    MonitorSection(identity, section);
+    return same || (canSave && WritePrivateProfileStringW(section, L"Video", *path ? path : nullptr, ini));
+}
+
+const wchar_t* LibraryVideo(UINT slot) { return slot < kLibraryCapacity ? library[slot] : nullptr; }
+
+UINT FindLibraryVideo(const wchar_t* path) {
+    if (path && *path) {
+        for (UINT slot = 0; slot < kLibraryCapacity; ++slot) {
+            if (library[slot] && CompareStringOrdinal(library[slot], -1, path, -1, TRUE) == CSTR_EQUAL) return slot;
+        }
+    }
+    return kLibraryCapacity;
+}
+
+bool AddLibraryVideo(const wchar_t* path) {
+    if (!canSave || !path || !*path || wcslen(path) >= kVideoPathChars - 1 || wcspbrk(path, L"\r\n\"")) return false;
+    const UINT existing = FindLibraryVideo(path);
+    if (existing < kLibraryCapacity && !volatileLibrary[existing]) return true;
+    UINT slot = existing;
+    if (slot == kLibraryCapacity) {
+        for (slot = 0; slot < kLibraryCapacity && library[slot]; ++slot) {}
+        if (slot == kLibraryCapacity) return false;
+    }
+    wchar_t* copy = library[slot] ? nullptr : CopyVideoPath(path);
+    if (!library[slot] && !copy) return false;
+    wchar_t key[12];
+    LibraryKey(slot, key);
+    if (!WritePrivateProfileStringW(L"Library", key, library[slot] ? library[slot] : copy, ini)) {
+        if (copy) HeapFree(GetProcessHeap(), 0, copy);
+        return false;
+    }
+    if (copy) library[slot] = copy;
+    volatileLibrary[slot] = false;
+    return true;
+}
+
+bool RemoveLibraryVideo(UINT slot) {
+    if (!LibraryVideo(slot)) return false;
+    wchar_t key[12];
+    LibraryKey(slot, key);
+    if (!volatileLibrary[slot] && (!canSave || !WritePrivateProfileStringW(L"Library", key, nullptr, ini))) return false;
+    HeapFree(GetProcessHeap(), 0, library[slot]);
+    library[slot] = nullptr;
+    volatileLibrary[slot] = false;
+    return true;
+}
+
+void ReleaseLibrary() {
+    for (UINT slot = 0; slot < kLibraryCapacity; ++slot) {
+        if (library[slot]) HeapFree(GetProcessHeap(), 0, library[slot]);
+        library[slot] = nullptr;
+        volatileLibrary[slot] = false;
+    }
 }
 
 bool SaveFps(Settings& settings, UINT fps) {
@@ -244,6 +405,21 @@ bool SaveVolume(Settings& settings, UINT volume) {
     return true;
 }
 
+bool SavePowerOptions(Settings& settings, const PowerOptions& power) {
+    if (settings.power.rules == power.rules && settings.power.onBattery == power.onBattery &&
+        settings.power.onSaver == power.onSaver && wcscmp(settings.power.apps, power.apps) == 0) return true;
+    if (!canSave || wcspbrk(power.apps, L"\r\n")) return false;
+    wchar_t values[1152];
+    const int prefix = swprintf_s(values, L"Rules=%u|OnBattery=%u|OnSaver=%u|Apps=",
+                                 power.rules, static_cast<UINT>(power.onBattery), static_cast<UINT>(power.onSaver));
+    if (prefix < 0 || wcscpy_s(values + prefix, ARRAYSIZE(values) - prefix - 1, power.apps)) return false;
+    values[prefix + wcslen(power.apps) + 1] = L'\0';
+    for (int i = 0; i < prefix; ++i) if (values[i] == L'|') values[i] = L'\0';
+    if (!WritePrivateProfileSectionW(L"SmartPause", values, ini)) return false;
+    settings.power = power;
+    return true;
+}
+
 Resolution EffectiveResolution(const Settings& settings) {
     return settings.resolution == Resolution::Auto ?
         (settings.profile == Profile::Eco ? Resolution::Low : Resolution::Full) : settings.resolution;
@@ -280,21 +456,25 @@ bool SaveVideoTuning(const Settings& settings, const VideoTuning& tuned) {
 
 bool StartsWithWindows() {
     wchar_t expected[261];
-    wchar_t actual[261];
-    DWORD bytes = sizeof(actual);
-    return MakeRunCommand(expected) &&
-        RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, actual, &bytes) == ERROR_SUCCESS &&
-        CompareStringOrdinal(actual, -1, expected, -1, TRUE) == CSTR_EQUAL;
+    return MakeRunCommand(expected) && RunValueMatches(kRunValue, expected);
 }
 
 bool SetStartWithWindows(bool enabled) {
     if (!enabled) {
-        const LSTATUS result = RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue);
-        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
+        const bool removed = DeleteRunValue(kRunValue);
+        return (!LegacyStartupMatches() || DeleteRunValue(kLegacyRunValue)) && removed;
     }
-    if (StartsWithWindows()) return true;
     wchar_t command[261];
-    return MakeRunCommand(command) &&
-        RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, REG_SZ, command,
-                        static_cast<DWORD>((wcslen(command) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    const bool saved = StartsWithWindows() ||
+        (MakeRunCommand(command) && RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, REG_SZ, command,
+            static_cast<DWORD>((wcslen(command) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    return saved && (!LegacyStartupMatches() || DeleteRunValue(kLegacyRunValue));
+}
+
+void MigrateLegacyStartup() {
+    DWORD bytes = 0;
+    const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_ANY, nullptr, nullptr, &bytes);
+    if ((status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) && LegacyStartupMatches()) {
+        if (!SetStartWithWindows(true)) OutputDebugStringW(L"Motile: Windows startup migration failed\n");
+    }
 }
