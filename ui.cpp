@@ -764,13 +764,11 @@ void ApplyBackdrop(HWND window) {
     const auto set = reinterpret_cast<decltype(&DwmSetWindowAttribute)>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
     if (set) {
         const BOOL dark = TRUE;
-        const DWORD rounded = DWMWCP_ROUND, mica = DWMSBT_MAINWINDOW;
+        const DWORD rounded = DWMWCP_ROUND;
         if (FAILED(set(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark))) &&
             FAILED(set(window, 19, &dark, sizeof(dark)))) OutputDebugStringW(L"Motile: dark title bar unavailable\n");
         if (FAILED(set(window, DWMWA_WINDOW_CORNER_PREFERENCE, &rounded, sizeof(rounded))))
             OutputDebugStringW(L"Motile: rounded corners unavailable\n");
-        if (FAILED(set(window, DWMWA_SYSTEMBACKDROP_TYPE, &mica, sizeof(mica))))
-            OutputDebugStringW(L"Motile: using the solid settings background\n");
     }
     FreeLibrary(dwm);
 }

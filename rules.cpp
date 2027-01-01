@@ -1,13 +1,10 @@
 #include "rules.h"
 
-#include "render_cpu.h"
-
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
-#include <wbemidl.h>
 #include <wtsapi32.h>
-#include <new>
+#include <stddef.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -24,6 +21,8 @@ constexpr GUID kLidSwitch{0xba3e0f4d, 0xb817, 0x4094, {0xa2, 0xd1, 0xd5, 0x63, 0
 constexpr const GUID* kPowerNotifications[] = {
     &kPowerSource, &kBatterySaver, &kEnergySaver, &kConsoleDisplay, &kSessionDisplay, &kLidSwitch
 };
+constexpr UINT_PTR kProcessTimer = 3;
+constexpr UINT kProcessCheckMs = 3000;
 using DwmAttribute = decltype(&DwmGetWindowAttribute);
 
 struct Rules {
@@ -37,12 +36,12 @@ struct Rules {
     HRGN windowRegion = nullptr;
     HRGN monitorRegion = nullptr;
     HRGN uncovered = nullptr;
-    HANDLE processStop = nullptr;
     HANDLE listedProcess = nullptr;
     HANDLE listedExit = nullptr;
     DWORD session = 0;
     bool sessionKnown = false;
     bool sessionNotifications = false;
+    bool processTimer = false;
     bool evaluationQueued = false;
     bool monitoring = false;
     bool locked = false;
@@ -207,108 +206,31 @@ bool ListedAppRunning() {
     return found;
 }
 
-class ProcessEvents final : public IWbemObjectSink {
-public:
-    explicit ProcessEvents(HWND target) : target_(target) {}
-    STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (iid != __uuidof(IUnknown) && iid != __uuidof(IWbemObjectSink)) return E_NOINTERFACE;
-        *out = static_cast<IWbemObjectSink*>(this);
-        AddRef();
-        return S_OK;
+bool HasListedApps(const wchar_t* list) {
+    while (*list) {
+        if (*list != L',' && *list != L';' && !Space(*list)) return true;
+        ++list;
     }
-    STDMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&refs_)); }
-    STDMETHODIMP_(ULONG) Release() override {
-        const LONG count = InterlockedDecrement(&refs_);
-        if (!count) delete this;
-        return static_cast<ULONG>(count);
-    }
-    STDMETHODIMP Indicate(LONG count, IWbemClassObject**) override {
-        // Treat incoming events only as wakeups. A local process snapshot makes the decision.
-        if (count > 0) PostMessageW(target_, kProcessWatchMessage, 0, 0);
-        return S_OK;
-    }
-    STDMETHODIMP SetStatus(LONG, HRESULT, BSTR, IWbemClassObject*) override { return S_OK; }
-private:
-    HWND target_;
-    volatile LONG refs_ = 1;
-};
-
-struct ProcessWatch {
-    HWND window;
-    HANDLE stop;
-};
-
-HRESULT Subscribe(IWbemServices* service, IWbemObjectSink* sink, const wchar_t* statement) {
-    const BSTR language = SysAllocString(L"WQL");
-    const BSTR query = SysAllocString(statement);
-    const HRESULT result = language && query ? service->ExecNotificationQueryAsync(language, query, 0, nullptr, sink) : E_OUTOFMEMORY;
-    SysFreeString(query);
-    SysFreeString(language);
-    return result;
+    return false;
 }
 
-void WatchProcesses(const ProcessWatch& watch) {
-    MfPtr<IWbemLocator> locator;
-    MfPtr<IWbemServices> service;
-    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(locator.Put())))) return;
-    const BSTR local = SysAllocString(L"ROOT\\CIMV2");
-    if (!local) return;
-    const HRESULT connected = locator->ConnectServer(local, nullptr, nullptr, nullptr, WBEM_FLAG_CONNECT_USE_MAX_WAIT,
-                                                      nullptr, nullptr, service.Put());
-    SysFreeString(local);
-    if (FAILED(connected) || FAILED(CoSetProxyBlanket(service.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
-                                                     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
-                                                     nullptr, EOAC_NONE))) return;
-    auto* sink = new (std::nothrow) ProcessEvents(watch.window);
-    if (!sink) return;
-    const HRESULT started = Subscribe(service.Get(), sink, L"SELECT * FROM Win32_ProcessStartTrace");
-    const HRESULT stopped = Subscribe(service.Get(), sink, L"SELECT * FROM Win32_ProcessStopTrace");
-    if (SUCCEEDED(started) || SUCCEEDED(stopped)) {
-        PostMessageW(watch.window, kProcessWatchMessage, 0, 0);
-        WaitForSingleObject(watch.stop, INFINITE);
-        if (FAILED(service->CancelAsyncCall(sink))) OutputDebugStringW(L"Motile: WMI subscription cleanup failed\n");
-    }
-    sink->Release();
-}
-
-DWORD WINAPI ProcessThread(void* argument) {
-    auto* start = static_cast<ProcessWatch*>(argument);
-    const ProcessWatch watch = *start;
-    delete start;
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (SUCCEEDED(com)) {
-        WatchProcesses(watch);
-        CoUninitialize();
-    }
-    CloseHandle(watch.stop);
-    return 0;
+void CALLBACK ProcessTimer(HWND, UINT, UINT_PTR, DWORD) {
+    QueueRules();
 }
 
 void UpdateProcessWatch() {
-    const bool wanted = rules.monitoring && Enabled(PauseListed) && rules.options.apps[0];
-    if (!wanted && rules.processStop) {
-        SetEvent(rules.processStop);
-        CloseHandle(rules.processStop);
-        rules.processStop = nullptr;
+    const bool pausedBySystem = (Enabled(PauseLocked) && rules.locked) ||
+        (Enabled(PauseDisplayOff) && (rules.consoleOff || rules.sessionOff || rules.lidClosed || rules.suspended)) ||
+        (Enabled(PauseRemote) && rules.remote);
+    const bool wanted = rules.window && rules.monitoring && Enabled(PauseListed) &&
+                        HasListedApps(rules.options.apps) && !rules.listedProcess && !pausedBySystem;
+    if (!wanted && rules.processTimer) {
+        KillTimer(rules.window, kProcessTimer);
+        rules.processTimer = false;
         return;
     }
-    if (!wanted || rules.processStop) return;
-    const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!stop) return;
-    HANDLE workerStop = nullptr;
-    const HANDLE process = GetCurrentProcess();
-    if (!DuplicateHandle(process, stop, process, &workerStop, SYNCHRONIZE, FALSE, 0)) { CloseHandle(stop); return; }
-    auto* watch = new (std::nothrow) ProcessWatch{rules.window, workerStop};
-    const HANDLE thread = watch ? CreateThread(nullptr, 0, ProcessThread, watch, 0, nullptr) : nullptr;
-    if (thread) {
-        rules.processStop = stop;
-        CloseHandle(thread);
-    } else {
-        delete watch;
-        CloseHandle(workerStop);
-        CloseHandle(stop);
+    if (wanted && !rules.processTimer) {
+        rules.processTimer = SetTimer(rules.window, kProcessTimer, kProcessCheckMs, ProcessTimer) != 0;
     }
 }
 
@@ -410,10 +332,12 @@ RuleDecision EvaluateRules(bool playbackEnabled) {
     rules.evaluationQueued = false;
     if (rules.monitoring != playbackEnabled) {
         rules.monitoring = playbackEnabled;
-        UpdateProcessWatch();
         if (!playbackEnabled) ClearListedProcess();
     }
-    if (!playbackEnabled) return {};
+    if (!playbackEnabled) {
+        UpdateProcessWatch();
+        return {};
+    }
     const auto battery = rules.battery ? rules.options.onBattery : BatteryAction::Nothing;
     // Windows 11 can report legacy Battery Saver as off while Energy Saver is active.
     const bool saving = rules.energySaver == EnergySaverState::Unknown
@@ -428,6 +352,7 @@ RuleDecision EvaluateRules(bool playbackEnabled) {
     else if (battery == BatteryAction::Pause) result.reason = PauseReason::Battery;
     else if (ListedAppRunning()) result.reason = PauseReason::ListedApp;
     else if (Enabled(PauseGaming) && Gaming()) result.reason = PauseReason::Gaming;
+    UpdateProcessWatch();
     if (result.reason != PauseReason::None || !Enabled(PauseCovered)) return result;
 
     if (rules.coverage && rules.windowRegion && rules.monitorRegion && rules.uncovered &&
@@ -444,6 +369,7 @@ RuleDecision EvaluateRules(bool playbackEnabled) {
 void StopRules() {
     ClearListedProcess();
     rules.options.rules = 0;
+    rules.monitoring = false;
     UpdateProcessWatch();
     for (HWINEVENTHOOK hook : rules.hooks) if (hook) UnhookWinEvent(hook);
     for (HPOWERNOTIFY notification : rules.notifications) if (notification) UnregisterPowerSettingNotification(notification);
