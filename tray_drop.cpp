@@ -12,12 +12,44 @@ struct TrayDrop {
     HWND controller, target, capture;
     UINT icon;
     HWINEVENTHOOK captureHook, dragHook, trayEvents;
+    UINT_PTR settleTimer;
+    UINT settleRemaining;
+    UINT settleTicks;
+    RECT lastRect;
     bool dragging;
 };
 TrayDrop tray{};
 
+void StopSettleTimer() {
+    if (tray.settleTimer) {
+        KillTimer(nullptr, tray.settleTimer);
+        tray.settleTimer = 0;
+    }
+    tray.settleRemaining = 0;
+    tray.settleTicks = 0;
+    tray.lastRect = {};
+}
+
 void HideTarget() {
     if (tray.target) ShowWindow(tray.target, SW_HIDE);
+}
+
+void CALLBACK SettleTimer(HWND, UINT, UINT_PTR, DWORD) {
+    if (!tray.controller || (!tray.dragging && !tray.capture) || !tray.settleRemaining || tray.settleTicks >= 30) {
+        StopSettleTimer();
+        if (!tray.dragging && !tray.capture) RefreshTrayDrop();
+        return;
+    }
+    --tray.settleRemaining;
+    ++tray.settleTicks;
+    RefreshTrayDrop();
+    if (!tray.settleRemaining || tray.settleTicks >= 30) StopSettleTimer();
+}
+
+void StartSettleTimer() {
+    tray.settleRemaining = 12;
+    tray.settleTicks = 0;
+    if (!tray.settleTimer) tray.settleTimer = SetTimer(nullptr, 0, 50, SettleTimer);
 }
 
 LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -27,6 +59,7 @@ LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (!(wParam & (MK_LBUTTON | MK_RBUTTON))) {
             tray.capture = nullptr;
             tray.dragging = false;
+            StopSettleTimer();
             HideTarget();
         }
         return 0;
@@ -55,7 +88,10 @@ bool ShellTrayWindow(HWND window) {
 }
 
 void CALLBACK ShellEvent(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) {
-    if (window && ShellTrayWindow(GetAncestor(window, GA_ROOT))) RefreshTrayDrop();
+    if (window && ShellTrayWindow(GetAncestor(window, GA_ROOT))) {
+        if (tray.dragging || tray.capture) StartSettleTimer();
+        RefreshTrayDrop();
+    }
 }
 
 void CALLBACK DragEvent(HWINEVENTHOOK, DWORD event, HWND source, LONG, LONG, DWORD, DWORD) {
@@ -87,6 +123,7 @@ void StartTrayDrop(HINSTANCE instance, HWND controller, UINT icon) {
 
 void RefreshTrayDrop() {
     if (!tray.controller || (!tray.dragging && !tray.capture)) {
+        StopSettleTimer();
         HideTarget();
         if (tray.trayEvents) UnhookWinEvent(tray.trayEvents);
         tray.trayEvents = nullptr;
@@ -101,6 +138,10 @@ void RefreshTrayDrop() {
     const NOTIFYICONIDENTIFIER icon{sizeof(icon), tray.controller, tray.icon, {}};
     RECT rect{};
     if (Shell_NotifyIconGetRect(&icon, &rect) != S_OK || IsRectEmpty(&rect)) { HideTarget(); return; }
+    if (tray.settleTimer && !EqualRect(&rect, &tray.lastRect)) {
+        tray.lastRect = rect;
+        if (tray.settleRemaining < 6) tray.settleRemaining = 6;
+    }
     RECT previous{};
     if (tray.target && IsWindowVisible(tray.target) && GetWindowRect(tray.target, &previous) && EqualRect(&rect, &previous)) return;
     HideTarget();
@@ -121,6 +162,7 @@ void RefreshTrayDrop() {
 }
 
 void StopTrayDrop() {
+    StopSettleTimer();
     if (tray.captureHook) UnhookWinEvent(tray.captureHook);
     if (tray.dragHook) UnhookWinEvent(tray.dragHook);
     if (tray.trayEvents) UnhookWinEvent(tray.trayEvents);
