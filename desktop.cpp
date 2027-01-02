@@ -31,6 +31,31 @@ struct Surface {
 Surface* surfaces;
 ATOM surfaceClass;
 DesktopPainter desktopPainter;
+HWINEVENTHOOK desktopHook;
+HWND desktopWatcher;
+bool desktopOrderQueued;
+
+bool ClassMatches(HWND window, const wchar_t* expected) {
+    wchar_t name[32]{};
+    return GetClassNameW(window, name, ARRAYSIZE(name)) > 0 && lstrcmpW(name, expected) == 0;
+}
+
+bool IsOurSurface(HWND window) {
+    for (const Surface* surface = surfaces; surface; surface = surface->next) {
+        if (surface->window == window) return true;
+    }
+    return false;
+}
+
+void CALLBACK DesktopShellEvent(HWINEVENTHOOK, DWORD event, HWND window, LONG objectId, LONG, DWORD, DWORD) {
+    if (!surfaces || !desktopWatcher || !window || desktopOrderQueued) return;
+    if (objectId != OBJID_WINDOW && !(event == EVENT_OBJECT_REORDER && objectId == OBJID_CLIENT)) return;
+    if (!ClassMatches(window, kWorkerClass) && !ClassMatches(window, L"Progman") &&
+        !ClassMatches(window, kIconViewClass)) {
+        return;
+    }
+    desktopOrderQueued = PostMessageW(desktopWatcher, kDesktopOrderMessage, 0, 0) != FALSE;
+}
 
 struct DisplayScan { DisplayOutput* outputs; UINT count; };
 
@@ -169,6 +194,41 @@ HWND FindMonitorParent(const ShellLayers& layers, const RECT& monitor, RECT& pla
     return nullptr;
 }
 
+bool NeedsRaisedRestack(const ShellLayers& layers) {
+    bool seenIconView = false;
+    bool seenWorker = false;
+    for (HWND child = GetWindow(layers.iconHost, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (child == layers.iconView) {
+            seenIconView = true;
+            continue;
+        }
+        if (IsOurSurface(child)) {
+            if (!seenIconView || seenWorker) return true;
+            continue;
+        }
+        if (seenIconView && OwnedBy(child, layers.process) && IsWindowVisible(child) &&
+            ClassMatches(child, kWorkerClass)) {
+            seenWorker = true;
+        }
+    }
+    return false;
+}
+
+bool SurfaceMatchesLayout(const ShellLayers& layers, const Surface& surface) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!IsWindow(surface.window) || !GetMonitorInfoW(surface.target.monitor, &info)) return false;
+    RECT actual{};
+    if (!GetWindowRect(surface.window, &actual) || !EqualRect(&actual, &info.rcMonitor)) return false;
+    RECT placement{};
+    const HWND expectedParent = FindMonitorParent(layers, info.rcMonitor, placement);
+    if (expectedParent) return GetAncestor(surface.window, GA_PARENT) == expectedParent;
+    // During a raised-Progman slideshow transition, Explorer may briefly hide/swap WorkerW;
+    // keep surfaces parented to Progman rather than tearing down while Progman still hosts them.
+    return GetAncestor(surface.window, GA_PARENT) == layers.iconHost &&
+           MonitorRectInParent(layers.iconHost, info.rcMonitor, placement);
+}
+
 void PaintSurface(HWND window, HDC dc, const RECT& bounds) {
     const auto* surface = reinterpret_cast<const Surface*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (surface && surface->target.covered) return;
@@ -278,7 +338,7 @@ UINT ReadDisplays(DisplayOutput (&outputs)[kMaxDisplays]) {
     return scan.count;
 }
 
-bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show) {
+bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show, HWND watcher) {
     if (surfaces) return true;
     desktopPainter = painter;
     DWORD process = 0;
@@ -308,6 +368,12 @@ bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show) {
         DetachDesktop();
         return false;
     }
+    if (watcher) {
+        desktopWatcher = watcher;
+        desktopOrderQueued = false;
+        desktopHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, nullptr, DesktopShellEvent,
+                                      process, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
     if (!show || RevealDesktop()) return true;
     DetachDesktop();
     return false;
@@ -315,15 +381,42 @@ bool AttachDesktop(HINSTANCE instance, DesktopPainter painter, bool show) {
 
 bool RevealDesktop(DesktopReady ready) {
     if (!surfaces) return false;
+    bool shown = false;
     for (const Surface* surface = surfaces; surface; surface = surface->next) {
         const bool wanted = !ready || ready(surface->target.monitor);
         if (wanted == (IsWindowVisible(surface->window) != FALSE)) continue;
         if (!wanted) { ShowWindow(surface->window, SW_HIDE); continue; }
+        shown = true;
         if (!SetWindowPos(surface->window, nullptr, 0, 0, 0, 0,
                           SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
             !IsWindowVisible(surface->window) ||
             !RedrawWindow(surface->window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW)) {
             return false;
+        }
+    }
+    return !shown || RestackDesktop();
+}
+
+bool RestackDesktop() {
+    desktopOrderQueued = false;
+    if (!surfaces) return true;
+    DWORD process = 0;
+    const HWND shell = GetShellWindow();
+    const HWND progman = FindWindowW(L"Progman", nullptr);
+    if (!shell || !GetWindowThreadProcessId(shell, &process) || !OwnedBy(progman, process)) return false;
+    const ShellLayers layers = FindShellLayers(progman, process);
+    if (!layers.iconHost || !layers.iconView) return false;
+    for (const Surface* surface = surfaces; surface; surface = surface->next) {
+        if (!SurfaceMatchesLayout(layers, *surface)) return false;
+    }
+    if (GetAncestor(surfaces->window, GA_PARENT) != layers.iconHost || !NeedsRaisedRestack(layers)) return true;
+    for (const Surface* surface = surfaces; surface; surface = surface->next) {
+        if (!SetWindowPos(surface->window, layers.iconView, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+            return false;
+        }
+        if (IsWindowVisible(surface->window)) {
+            RedrawWindow(surface->window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         }
     }
     return true;
@@ -367,6 +460,12 @@ bool SetDesktopCoverage(HRGN covered) {
 }
 
 void DetachDesktop() {
+    if (desktopHook) {
+        UnhookWinEvent(desktopHook);
+        desktopHook = nullptr;
+    }
+    desktopWatcher = nullptr;
+    desktopOrderQueued = false;
     while (surfaces) {
         Surface* surface = surfaces;
         surfaces = surface->next;

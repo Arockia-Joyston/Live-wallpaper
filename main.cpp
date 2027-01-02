@@ -331,7 +331,7 @@ void UpdatePlayback(HWND window) {
     app.playback = ReadPlayerView();
     if ((app.playback.hasFrame || app.playback.wantsGpuTargets) && !app.desktopAttempted) {
         app.desktopAttempted = true;
-        app.desktopAttached = AttachDesktop(app.instance, PaintPlayerFrame, false);
+        app.desktopAttached = AttachDesktop(app.instance, PaintPlayerFrame, false, window);
         app.desktopUnavailable = !app.desktopAttached;
         if (app.desktopAttached) {
             SetDesktopCoverage(app.power.covered);
@@ -702,6 +702,12 @@ LRESULT CALLBACK ControllerProc(HWND window, UINT message, WPARAM wParam, LPARAM
         return 0;
     case kPlayerMessage:
         UpdatePlayback(window);
+        return 0;
+    case kDesktopOrderMessage:
+        if (app.desktopAttached && !RestackDesktop()) QueueDesktopRefresh(window);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETDESKWALLPAPER && app.desktopAttached && !RestackDesktop()) QueueDesktopRefresh(window);
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:

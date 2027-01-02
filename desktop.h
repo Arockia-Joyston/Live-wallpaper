@@ -24,8 +24,11 @@ struct DesktopTarget {
     bool covered;
 };
 
-bool AttachDesktop(HINSTANCE instance, DesktopPainter painter = nullptr, bool show = true);
+constexpr UINT kDesktopOrderMessage = WM_APP + 7;
+
+bool AttachDesktop(HINSTANCE instance, DesktopPainter painter = nullptr, bool show = true, HWND watcher = nullptr);
 bool RevealDesktop(DesktopReady ready = nullptr);
+bool RestackDesktop();
 DesktopTarget* CopyDesktopTargets(UINT& count);
 bool SetDesktopCoverage(HRGN covered);
 void RepaintDesktop(DesktopReady ready = nullptr);
